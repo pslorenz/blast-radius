@@ -3,7 +3,7 @@
 Working notes for anyone continuing this project (including future me because I am chasing too many squirrels at any given point). For the
 user-facing overview and GitHub Pages setup, see `README.md`.
 
-Current version: **v0.9.2** (pre-v1). Knowledge base: **2026.11.11**.
+Current version: **v0.10.0** (pre-v1). Knowledge base: **2026.12.06**.
 
 ---
 
@@ -112,6 +112,16 @@ planting edge in the backdoor chain, `selfEscalates` marks a permission that can
 grant itself a Direct permission with no tenant dependency, `writesOpenGroups`
 marks ordinary-group writers, and roles carry `templateId`. Adding a permission
 or role is a `kb.js`-only change.
+
+Permission type is a KB field too: `types: ["application"]` or `["delegated"]` where
+Graph offers only one form. Otherwise single-app input supplies it (chip toggle, or the
+type column of a pasted Entra Permissions list) and tenant exports supply it
+(appRoleAssignments vs oauth2PermissionGrants). Unknown is scored as application and
+said so. Delegated grants are capped at conditional and never drive tenant edges.
+`COMBINATIONS` (kb.js) lists capabilities that need more than one permission; they are
+reported beside the verdict and never change it. Controls and vendor questions take an
+optional `when` (perms, tags, combos, refreshToken, typeUnknown) and are hidden when it
+doesn't match; tests check every id a `when` or combination names exists in the KB.
 
 Direct entries tagged `impact: "availability"` (Conditional Access write, user
 delete/disable) are Global-Admin-level lockouts, not privilege paths. The engine

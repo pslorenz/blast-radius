@@ -26,11 +26,14 @@
 //   plantsCredentials: "any" | "owned"  can add a credential to any app / apps it owns
 //   selfEscalates: true                 can grant itself a Direct permission, no tenant dependency
 //   writesOpenGroups: true              can change membership of non-role-assignable groups
+// types: ["application"] | ["delegated"]  set only when Graph offers one form, so the
+//   type is known without asking. Absent = both forms exist; the input decides.
+// refreshToken: true   granting it lets the app hold a refresh token (offline_access)
 // tier: 1 = tenant-takeover class, 2 = broad data / sensitive, 3 = scoped
 // guid: Graph appRoleId where known, so exports carrying only GUIDs still match.
 // ============================================================================
 
-const KB_VERSION = "2026.11.11b";
+const KB_VERSION = "2026.12.06";
 
 // Knowledge-base freshness. KB_VERSION is YYYY.MM.DD plus an optional revision letter.
 const KB_STALE_DAYS = 90;
@@ -40,7 +43,7 @@ function kbIsStale() { return kbAgeDays() > KB_STALE_DAYS; }
 function kbDateLabel() { return KB_DATE.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }); }
 function kbAgeLabel() { const d = kbAgeDays(); return `updated ${kbDateLabel()}, ${d} day${d === 1 ? "" : "s"} old`; }
 
-const TOOL_VERSION = "0.9.2";
+const TOOL_VERSION = "0.10.0";
 // Classification changes are security-sensitive. A wrong "no known path" is worse
 // than a wrong "exposed". Record notable KB changes here so a defender can tell
 // whether a verdict from a prior run still holds:
@@ -92,6 +95,17 @@ const TOOL_VERSION = "0.9.2";
 //    mode still confirms the app-credential chain from the export).
 //    User-PasswordProfile.ReadWrite.All and UserAuthMethod-QR.ReadWrite.All moved
 //    to tier 2 conditional; QR was direct.
+//  2026.12.06 (v0.10.0): Teams coverage. Added 24 permissions, GUIDs from the
+//    Microsoft Graph permissions reference: tenant-wide chat read and membership
+//    (ChatMessage.Read.All, Chat.Read.All, ChatMember.ReadWrite.All,
+//    TeamMember.ReadWrite.All, ChannelMember.ReadWrite.All), Channel.Delete.All,
+//    the three TeamsAppInstallation.ReadWriteAndConsentFor* permissions,
+//    AppCatalog.ReadWrite.All (tier 2); Sites.Read.All and Group.Read.All (tier 2);
+//    basic Teams, catalog, domain, organization and group-membership reads, and the
+//    profile and email sign-in scopes (tier 3). None is a Global Admin path, so no
+//    escalation verdict changes. New: `types` (permissions Graph offers in one form
+//    only), `refreshToken` on offline_access, COMBINATIONS (persistence,
+//    destruction, fraud), and `when` on controls and vendor questions.
 
 // Microsoft's first-party app-owner tenant. Credentials on Microsoft-owned service
 // principals skip the generic vendor rule and get their own high-severity flag
@@ -774,7 +788,7 @@ const PERMISSIONS = [
   },
   {
     id: "full_access_as_app", guid: "dc890d15-9560-4a4c-9b7f-a736ec74ec40",
-    label: "Full access to all mailboxes (Office 365 Exchange Online)", api: "Exchange",
+    label: "Full access to all mailboxes (Office 365 Exchange Online)", api: "Exchange", types: ["application"],
     escalation: "none", tier: 2,
     plain: "Classic Exchange app permission: full access to every mailbox in the org. The backup-app staple.",
     canRead: ["mail"], canWrite: ["mail"],
@@ -783,7 +797,7 @@ const PERMISSIONS = [
   },
   {
     id: "Exchange.ManageAsApp", guid: "dc50a0fb-09a3-484d-be87-e023b12c6440",
-    label: "Manage Exchange as application", api: "Exchange",
+    label: "Manage Exchange as application", api: "Exchange", types: ["application"],
     escalation: "conditional", tier: 2,
     plain: "Lets the app run Exchange admin operations. Paired with the Exchange Administrator role it means full control of mail flow and mailboxes.",
     canRead: ["mail"], canWrite: ["mail"],
@@ -804,6 +818,94 @@ const PERMISSIONS = [
     escalation: "none", tier: 2,
     plain: "Can read every Teams channel message in the tenant.",
     canRead: ["teams"], canWrite: [], tags: ["teams"],
+  },
+  {
+    id: "ChatMessage.Read.All", guid: "b9bb2381-47a4-46cd-aafb-00cb12f68504",
+    label: "Read all chat messages", api: "Graph", types: ["application"],
+    escalation: "none", tier: 2,
+    plain: "Can read every one-to-one and group chat message in the tenant, not only chats the app takes part in.",
+    canRead: ["teams"], canWrite: [],
+    note: "Resource-specific consent (ChatMessage.Read.Chat) limits a Teams app to the chats it is installed in. Ask the vendor why tenant-wide read is needed.",
+    tags: ["teams"],
+  },
+  {
+    id: "Chat.Read.All", guid: "6b7d71aa-70aa-4810-a8d9-5d9fb2830017",
+    label: "Read all chat messages", api: "Graph", types: ["application"],
+    escalation: "none", tier: 2,
+    plain: "Can read every Teams chat in the tenant, private conversations included.",
+    canRead: ["teams"], canWrite: [], tags: ["teams"],
+  },
+  {
+    id: "ChatMember.ReadWrite.All", guid: "57257249-34ce-4810-a8a2-a03adf0c5693",
+    label: "Add and remove members from all chats", api: "Graph", types: ["application"],
+    escalation: "none", tier: 2,
+    plain: "Can add any account in the directory to any chat, or remove people from it. An account added this way keeps reading the chat after the app itself is removed.",
+    canRead: ["teams"], canWrite: ["teams"], tags: ["teams", "membership"],
+  },
+  {
+    id: "TeamMember.ReadWrite.All", guid: "0121dc95-1b9f-4aed-8bac-58c5ac466691",
+    label: "Add and remove members from all teams", api: "Graph",
+    escalation: "none", tier: 2,
+    plain: "Can add any account in the directory to any team, as a member or an owner. Team membership also opens the team's SharePoint files to that account.",
+    canRead: ["teams"], canWrite: ["teams"], tags: ["teams", "membership"],
+  },
+  {
+    id: "ChannelMember.ReadWrite.All", guid: "35930dcf-aceb-4bd1-b99a-8ffed403c974",
+    label: "Add and remove members from all channels", api: "Graph",
+    escalation: "none", tier: 2,
+    plain: "Can add accounts to private and shared channels across the tenant, or remove people from them.",
+    canRead: ["teams"], canWrite: ["teams"], tags: ["teams", "membership"],
+  },
+  {
+    id: "Channel.Delete.All", guid: "6a118a39-1227-45d4-af0c-ea7b40d210bc",
+    label: "Delete channels", api: "Graph",
+    escalation: "none", tier: 2,
+    plain: "Can delete channels in every team in the tenant. Team owners can restore a deleted channel for 30 days, but a mass deletion is an outage for every team at once.",
+    canRead: [], canWrite: ["teams"], tags: ["teams", "destructive"],
+  },
+  {
+    id: "TeamsAppInstallation.ReadWriteAndConsentForChat.All", guid: "6e74eff9-4a21-45d6-bc03-3a20f61f8281",
+    label: "Manage installation and permission grants of Teams apps for all chats", api: "Graph", types: ["application"],
+    escalation: "none", tier: 2,
+    plain: "Can install any app from the Teams catalog into any chat and grant that app's chat permissions, with no one in the chat approving.",
+    canRead: ["teams"], canWrite: ["teams", "app-permissions"], tags: ["teams", "app-install"],
+  },
+  {
+    id: "TeamsAppInstallation.ReadWriteAndConsentForTeam.All", guid: "b0c13be0-8e20-4bc5-8c55-963c23a39ce9",
+    label: "Manage installation and permission grants of Teams apps for all teams", api: "Graph", types: ["application"],
+    escalation: "none", tier: 2,
+    plain: "Can install any app from the Teams catalog into any team and grant that app's team permissions, with no team owner approving.",
+    canRead: ["teams"], canWrite: ["teams", "app-permissions"], tags: ["teams", "app-install"],
+  },
+  {
+    id: "TeamsAppInstallation.ReadWriteAndConsentForUser.All", guid: "32ca478f-f89e-41d0-aaf8-101deb7da510",
+    label: "Manage installation and permission grants of Teams apps in a user account", api: "Graph", types: ["application"],
+    escalation: "none", tier: 2,
+    plain: "Can install any app from the Teams catalog for any user and grant that app's user-level permissions, with no one approving.",
+    canRead: ["teams"], canWrite: ["teams", "app-permissions"], tags: ["teams", "app-install"],
+  },
+  {
+    id: "AppCatalog.ReadWrite.All", guid: "dc149144-f292-421e-b185-5953f2e98d7f",
+    label: "Read and write to all app catalogs", api: "Graph",
+    escalation: "none", tier: 2,
+    plain: "Can publish, update and remove apps in the organization's Teams app catalog, which every user in the tenant can then be given.",
+    canRead: ["apps"], canWrite: ["apps", "teams"],
+    note: "Microsoft Graph publishes to the catalog only with a delegated token. A signed-in Teams admin publishes without review; anyone else's submission waits for an admin.",
+    tags: ["teams", "app-catalog"],
+  },
+  {
+    id: "Sites.Read.All", guid: "332a536c-c7ef-4017-ab91-336970924f0d",
+    label: "Read items in all site collections", api: "Graph",
+    escalation: "none", tier: 2,
+    plain: "Can read every SharePoint site. Bulk document exfiltration.",
+    canRead: ["files"], canWrite: [], tags: ["files"],
+  },
+  {
+    id: "Group.Read.All", guid: "5b567255-7703-4780-807c-7be8301ae99b",
+    label: "Read all groups", api: "Graph",
+    escalation: "none", tier: 2,
+    plain: "Can read every group and its membership, and the conversations of Microsoft 365 groups.",
+    canRead: ["groups", "directory"], canWrite: [], tags: ["directory-read"],
   },
   {
     id: "Calendars.ReadWrite", guid: "ef54d2bf-783f-4e0f-bca1-3210c0444d99",
@@ -861,6 +963,76 @@ const PERMISSIONS = [
     tags: ["files","least-privilege"],
   },
   {
+    id: "Channel.Create", guid: "f3a65bd4-b703-46df-8f7e-0174fea562aa",
+    label: "Create channels", api: "Graph",
+    escalation: "none", tier: 3,
+    plain: "Can create channels in any team.",
+    canRead: [], canWrite: ["teams"], tags: ["teams"],
+  },
+  {
+    id: "Channel.ReadBasic.All", guid: "59a6b24b-4225-4393-8165-ebaec5f55d7a",
+    label: "Read the names and descriptions of all channels", api: "Graph",
+    escalation: "none", tier: 3,
+    plain: "Can list every channel's name and description, not its messages.",
+    canRead: ["teams"], canWrite: [], tags: ["teams"],
+  },
+  {
+    id: "Team.ReadBasic.All", guid: "2280dda6-0bfd-44ee-a2f4-cb867cfc4c1e",
+    label: "Get a list of all teams", api: "Graph",
+    escalation: "none", tier: 3,
+    plain: "Can list every team in the tenant, not its content.",
+    canRead: ["teams"], canWrite: [], tags: ["teams"],
+  },
+  {
+    id: "Team.Create", guid: "23fc2474-f741-46ce-8465-674744c5c361",
+    label: "Create teams", api: "Graph",
+    escalation: "none", tier: 3,
+    plain: "Can create new teams, each with its own group and SharePoint site.",
+    canRead: [], canWrite: ["teams"], tags: ["teams"],
+  },
+  {
+    id: "Chat.Create", guid: "d9c48af6-9ad9-47ad-82c3-63757137b9af",
+    label: "Create chats", api: "Graph",
+    escalation: "none", tier: 3,
+    plain: "Can start new chats with any users.",
+    canRead: [], canWrite: ["teams"], tags: ["teams"],
+  },
+  {
+    id: "AppCatalog.Read.All", guid: "e12dae10-5a57-4817-b79d-dfbec5348930",
+    label: "Read all app catalogs", api: "Graph",
+    escalation: "none", tier: 3,
+    plain: "Can list the apps in the Teams app catalog.",
+    canRead: ["apps"], canWrite: [], tags: ["teams"],
+  },
+  {
+    id: "AppCatalog.Submit", guid: "3db89e36-7fa6-4012-b281-85f3d9d9fd2e",
+    label: "Submit application packages to the catalog and cancel pending submissions", api: "Graph", types: ["delegated"],
+    escalation: "none", tier: 3,
+    plain: "Can submit a Teams app for an admin to review. Can't publish it without that review.",
+    canRead: [], canWrite: [], tags: ["teams"],
+  },
+  {
+    id: "GroupMember.Read.All", guid: "98830695-27a2-44f7-8c18-0c3ebc9698f6",
+    label: "Read all group memberships", api: "Graph",
+    escalation: "none", tier: 3,
+    plain: "Can read the membership of every group.",
+    canRead: ["groups"], canWrite: [], tags: ["directory-read"],
+  },
+  {
+    id: "Domain.Read.All", guid: "dbb9058a-0e50-45d7-ae91-66909b5d4664",
+    label: "Read domains", api: "Graph",
+    escalation: "none", tier: 3,
+    plain: "Can read the tenant's domains and their settings.",
+    canRead: ["directory"], canWrite: [], tags: ["directory-read"],
+  },
+  {
+    id: "Organization.Read.All", guid: "498476ce-e0fe-48b0-b801-37ba7e2685c6",
+    label: "Read organization information", api: "Graph",
+    escalation: "none", tier: 3,
+    plain: "Can read the organization's profile: name, address, licenses and similar settings.",
+    canRead: ["directory"], canWrite: [], tags: [],
+  },
+  {
     id: "Mail.ReadBasic", guid: "6be147d2-ea4f-4b5a-a3fa-3eab6f3c140a",
     label: "Read basic mail properties in all mailboxes", api: "Graph",
     escalation: "none", tier: 3,
@@ -876,15 +1048,29 @@ const PERMISSIONS = [
   },
   {
     id: "openid", guid: "37f7f235-527c-4136-accd-4a02d197296e",
-    label: "Sign users in (OpenID)", api: "Graph",
+    label: "Sign users in (OpenID)", api: "Graph", types: ["delegated"],
     escalation: "none", tier: 3,
     plain: "Lets users sign in to the app. No data access by itself.",
     canRead: ["self"], canWrite: [], tags: ["minimal"],
   },
   {
-    id: "offline_access", guid: "7427e0e9-2fba-42fe-b0c0-848c9e6a8182",
-    label: "Maintain access to data (refresh tokens)", api: "Graph",
+    id: "profile", guid: "14dad69e-099b-42c9-810b-d002981feec1",
+    label: "View users' basic profile", api: "Graph", types: ["delegated"],
     escalation: "none", tier: 3,
+    plain: "Lets the app see the signed-in user's name and basic profile. Sign-in scope.",
+    canRead: ["self"], canWrite: [], tags: ["minimal"],
+  },
+  {
+    id: "email", guid: "64a6cdd6-aab1-4aaf-94b8-3cc8405e90d0",
+    label: "View users' email address", api: "Graph", types: ["delegated"],
+    escalation: "none", tier: 3,
+    plain: "Lets the app see the signed-in user's email address. Sign-in scope.",
+    canRead: ["self"], canWrite: [], tags: ["minimal"],
+  },
+  {
+    id: "offline_access", guid: "7427e0e9-2fba-42fe-b0c0-848c9e6a8182",
+    label: "Maintain access to data (refresh tokens)", api: "Graph", types: ["delegated"],
+    escalation: "none", tier: 3, refreshToken: true,
     plain: "Lets the app keep a refresh token so it can act without the user present. Amplifies whatever other scopes it has.",
     canRead: ["self"], canWrite: [], tags: ["minimal"],
   },
@@ -1078,13 +1264,78 @@ const VENDOR_PRESETS = [
     desc: "Illustrative: an app that can walk itself to Global Admin. Shows what a direct-takeover verdict looks like.",
     appType: "multi-tenant",
     permissions: ["AppRoleAssignment.ReadWrite.All","Application.ReadWrite.All","Directory.Read.All"], roles: [] },
+  { name: "Teams-integrated helpdesk app (typical)",
+    desc: "Ticketing and helpdesk tools that live in Teams chats. Often ask for tenant-wide chat, membership and app-installation rights, plus a delegated catalog grant used at onboarding.",
+    appType: "multi-tenant",
+    permissions: ["ChatMessage.Read.All","Chat.ReadWrite.All","Chat.Create","ChatMember.ReadWrite.All","TeamsAppInstallation.ReadWriteAndConsentForChat.All",
+      "AppCatalog.ReadWrite.All","AppCatalog.Read.All","Channel.Create","Channel.Delete.All","Channel.ReadBasic.All","Team.ReadBasic.All",
+      "Files.ReadWrite.All","Sites.ReadWrite.All","User.ReadWrite.All","User.Read.All","Domain.Read.All","Organization.Read.All",
+      "openid","profile","email","offline_access"],
+    types: { "AppCatalog.ReadWrite.All": "delegated" },
+    roles: [] },
   { name: "Least-privilege SharePoint app",
     desc: "A well-designed integration using scoped access.",
     appType: "single-tenant",
     permissions: ["Sites.Selected","User.Read","offline_access"], roles: [] },
 ];
 
+// ---- COMBINATIONS ----------------------------------------------------------
+// Capabilities that no single permission gives, but a set does. None of these is
+// a Global Admin path, so they never change the escalation verdict; they are
+// reported beside it. A combination matches when every entry in `needs` is met by
+// at least one granted permission in `any`.
+//   as: "delegated"  the step only works with a delegated grant (the API has no
+//                    application form), so an application-only grant doesn't meet it
+// A combination met only through delegated grants depends on who signed in, and
+// is reported that way. Unknown permission types count as met (worst case) and the
+// result says the type was assumed.
+// kind: "persistence" | "destruction" | "fraud"
+const COMBINATIONS = [
+  { id: "teams-app-plant", kind: "persistence",
+    name: "Plant a Teams app that outlives this one",
+    needs: [
+      { any: ["AppCatalog.ReadWrite.All", "Directory.ReadWrite.All"], as: "delegated",
+        does: "publish an app to the organization's Teams catalog" },
+      { any: ["TeamsAppInstallation.ReadWriteAndConsentForChat.All", "TeamsAppInstallation.ReadWriteAndConsentForTeam.All",
+              "TeamsAppInstallation.ReadWriteAndConsentForUser.All"],
+        does: "install it into chats, teams or users and grant its permissions with no one approving" },
+    ],
+    plain: "A stolen credential can publish an attacker's app to the Teams catalog and install it across the tenant with its permissions already granted. The planted app has its own identity, so revoking or deleting this app leaves it in place.",
+    dependsOn: "Publishing needs a delegated token for a user with Teams admin rights. If the app also holds offline_access, that can be the refresh token of whoever completed onboarding.",
+    respond: "When removing this app, also check the Teams catalog for custom apps you didn't publish and uninstall them." },
+  { id: "planted-listener", kind: "persistence",
+    name: "Create an account and plant it in conversations",
+    needs: [
+      { any: ["User.ReadWrite.All", "User.Create"], does: "create a user account" },
+      { any: ["ChatMember.ReadWrite.All", "TeamMember.ReadWrite.All", "ChannelMember.ReadWrite.All"],
+        does: "add that account to chats, teams or channels" },
+    ],
+    plain: "A stolen credential can create an account and add it to private chats, teams and channels. The account keeps reading after this app is removed, and team membership opens the team's files too.",
+    respond: "When removing this app, review accounts it created and their chat, team and channel memberships." },
+  { id: "content-destruction", kind: "destruction",
+    name: "Wipe content and the places it lives",
+    needs: [
+      { any: ["Files.ReadWrite.All", "Sites.ReadWrite.All", "Sites.FullControl.All", "Sites.Manage.All", "Mail.ReadWrite", "full_access_as_app"],
+        does: "overwrite or delete files and mail" },
+      { any: ["Channel.Delete.All", "Group.ReadWrite.All"], does: "delete channels or whole teams and groups" },
+    ],
+    plain: "A stolen credential can overwrite or delete content and remove the channels and groups that hold it, in every tenant the app is installed in. Recycle bins and soft-delete give a window to recover, so test restore before you need it.",
+    respond: "Confirm you can restore Teams, SharePoint and mail without this vendor, especially if this vendor is your backup." },
+  { id: "thread-hijack", kind: "fraud",
+    name: "Read a conversation and reply in it as the sender",
+    needs: [
+      { any: ["Mail.Read", "Mail.ReadWrite", "full_access_as_app"], does: "read mail threads" },
+      { any: ["Mail.Send"], does: "send as any user" },
+    ],
+    plain: "A stolen credential can find an invoice or payment thread and reply inside it as the person who owns it. That is the business email compromise pattern, without a phished password.",
+    respond: "Tell finance to confirm payment changes out of band, whatever mailbox the request comes from." },
+];
+
 // ---- COMPENSATING CONTROLS -------------------------------------------------
+// when (optional): show the control only if the analysis contains one of:
+//   perms: [ids]   tags: [permission tags]   combos: [combination ids]
+//   refreshToken: true (a permission marked refreshToken was granted)
+// A control without `when` applies to every app of its type.
 // effort: 1 (toggle) .. 4 (project).  license: "Free" | "Entra P1" | "Entra P2"
 //  | "Workload ID Premium".  stops: "Prevents" | "Limits" | "Detects".
 const CONTROLS = [
@@ -1114,12 +1365,14 @@ const CONTROLS = [
     detail: "Service principal sign-ins are a separate tab from user sign-ins and need P1. Watch for app sign-ins from IPs outside Microsoft/Azure ranges. Without this you can't see a stolen vendor credential being used." },
   { name: "Scope mailbox access with Exchange RBAC for Applications",
     effort: 3, license: "Free", stops: "Limits", appliesSingle: true, appliesVendor: true,
+    when: { tags: ["mail"] },
     detail: "Instead of full_access_as_app over every mailbox, use Exchange's application RBAC + management scopes so the app only reaches the mailboxes it must. Turns 'all mail' into 'these 20 mailboxes.'" },
   { name: "Ship Graph activity logs to Log Analytics / SIEM",
     effort: 3, license: "Entra P1", stops: "Detects", appliesSingle: true, appliesVendor: true,
     detail: "Export sign-in and audit logs for retention and alerting. Note: directory READS via Graph still aren't logged anywhere, so this helps with changes and sign-ins, not reads." },
   { name: "Move SharePoint apps to Sites.Selected",
     effort: 3, license: "Free", stops: "Limits", appliesSingle: true, appliesVendor: false,
+    when: { perms: ["Files.ReadWrite.All", "Files.Read.All", "Sites.ReadWrite.All", "Sites.Read.All", "Sites.FullControl.All", "Sites.Manage.All"] },
     detail: "Where the vendor supports it, replace Sites.ReadWrite.All with Sites.Selected and grant only the specific sites needed. Depends on the vendor building for it, so often not possible for packaged vendor apps." },
   { name: "App management policy: block/limit secrets, cap lifetimes",
     effort: 2, license: "Free", stops: "Prevents", appliesSingle: true, appliesVendor: false,
@@ -1136,6 +1389,30 @@ const CONTROLS = [
   { name: "Entra ID Protection risky workload identities",
     effort: 2, license: "Workload ID Premium", stops: "Detects", appliesSingle: true, appliesVendor: true,
     detail: "Flags service principals showing risky behavior (anomalous sign-ins, leaked credentials). Detection aid, not prevention." },
+  { name: "Onboard with a dedicated account, then retire its token",
+    effort: 2, license: "Free", stops: "Limits", appliesSingle: true, appliesVendor: true,
+    when: { refreshToken: true },
+    detail: "offline_access means the app keeps a refresh token for whoever signed in, and acts with that person's rights while it lasts. Complete consent with a dedicated account that holds only the role the setup needs, not a daily Global Admin. When setup is done, revoke that account's sessions or disable it, and confirm with the vendor what stops working. Disabling the account or revoking its sessions ends its refresh tokens." },
+  { name: "Use resource-specific consent instead of tenant-wide Teams access",
+    effort: 3, license: "Free", stops: "Limits", appliesSingle: true, appliesVendor: true,
+    when: { perms: ["ChatMessage.Read.All", "Chat.Read.All", "Chat.ReadWrite.All", "ChannelMessage.Read.All"] },
+    detail: "Teams apps can declare resource-specific consent (for example ChatMessage.Read.Chat), which reaches only the chats and teams the app is installed in. Ask the vendor to move to it and drop the tenant-wide read. Depends on the vendor building for it." },
+  { name: "Review the Teams app catalog and keep Teams admins few",
+    effort: 2, license: "Free", stops: "Detects", appliesSingle: true, appliesVendor: true,
+    when: { tags: ["app-install", "app-catalog"] },
+    detail: "Check Teams admin center > Manage apps for custom apps you didn't publish, and where each is installed. Publishing to the catalog needs a Teams admin's delegated token, so keep Teams Administrator assignments few and behind PIM. A planted app has its own identity: removing the vendor app does not remove it." },
+  { name: "Review accounts and memberships the app can create",
+    effort: 2, license: "Free", stops: "Detects", appliesSingle: true, appliesVendor: true,
+    when: { tags: ["membership"] },
+    detail: "List accounts created by the app's service principal (the audit log records the actor) and their chat, team and channel memberships. Alert on 'Add member to team' or chat membership changes made by a service principal. An added account keeps its access after the app is gone." },
+  { name: "Prove you can restore without this vendor",
+    effort: 3, license: "Free", stops: "Limits", appliesSingle: true, appliesVendor: true,
+    when: { combos: ["content-destruction"] },
+    detail: "Recycle bins, soft-deleted groups and channels, and retention give a window to recover from a mass deletion, but test a restore of a team, a site and a mailbox before you rely on it. If this vendor is also your backup, the same stolen credential can reach production and the backups." },
+  { name: "Verify payment changes out of band",
+    effort: 1, license: "Free", stops: "Prevents", appliesSingle: true, appliesVendor: true,
+    when: { combos: ["thread-hijack"] },
+    detail: "An app that can read and send mail as anyone can reply inside a real invoice thread. A phone call to a known number before changing bank details stops the payment even when the email is genuine-looking and genuinely sent." },
   { name: "Vet the vendor before consent",
     effort: 2, license: "Free", stops: "Prevents", appliesSingle: false, appliesVendor: true,
     detail: "Ask: how do you store the app credential (cert in HSM vs plain secret)? Do you support scoped permissions (Sites.Selected, Exchange RBAC)? Why any directory role? How many separate app IDs am I consenting? The SkyKick vendor shipped seven app IDs." },
@@ -1169,12 +1446,23 @@ const PARTNER_CONTROLS = [
     detail: "If your RMM/PSA service principal sits in a GDAP group or holds broad consent across customers, a stolen app credential inherits that cross-tenant reach (the SkyKick pattern). Give automation its own least-privilege path, not a human-admin group." },
 ];
 
+// Strings apply to every vendor app; { text, when } entries use the same `when`
+// as CONTROLS and are asked only when it matches.
 const VENDOR_QUESTIONS = [
   "How is the application credential stored on your side: a certificate in an HSM, or a plain client secret?",
   "If your credential is compromised, can you rotate it without my involvement, and how fast?",
-  "Do you support scoped permissions like Sites.Selected for SharePoint or Exchange RBAC for Applications for mailboxes?",
+  { text: "Do you support scoped permissions like Sites.Selected for SharePoint or Exchange RBAC for Applications for mailboxes?",
+    when: { tags: ["mail", "files"] } },
   "Why does the app need any Entra directory role? Can it work without one?",
   "How many separate application IDs am I being asked to consent to, and what does each one do?",
   "Do you support certificate credentials and App Instance Property Lock?",
   "What IP ranges does your service sign in from, so I can alert on anything else?",
+  { text: "For each permission, is it delegated or application? Which ones stay in use after setup?",
+    when: { typeUnknown: true } },
+  { text: "Whose refresh token do you hold (offline_access), what roles does that account have, and what happens if I disable it after onboarding?",
+    when: { refreshToken: true } },
+  { text: "Can the app use resource-specific consent so it reaches only the chats and teams it is installed in?",
+    when: { perms: ["ChatMessage.Read.All", "Chat.Read.All", "Chat.ReadWrite.All", "ChannelMessage.Read.All"] } },
+  { text: "Which accounts, apps or memberships does the app create in my tenant, and how are they removed when I offboard?",
+    when: { tags: ["membership", "app-install", "app-catalog"] } },
 ];

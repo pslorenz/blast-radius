@@ -112,6 +112,32 @@ function hostileTenant() {
       await page.locator("#presets button").first().click();
       await page.click("#analyze");
       A((await page.locator("#results").innerText()).length > 200, "public: single-app preset analyzes");
+
+      // v0.10: combinations, type chips, unrecognized names, filtered controls
+      await page.locator("#presets button", { hasText: "Teams-integrated helpdesk" }).click();
+      await page.click("#analyze");
+      A(await page.locator("#results .combo").count() === 3, "public: helpdesk preset shows three combinations");
+      const ctrlNames = (await page.locator("#results .ctrl-name").allInnerTexts()).join("|");
+      A(!/Exchange RBAC/.test(ctrlNames) && /Exchange RBAC/.test(await page.locator("#results .hidden-note").textContent()),
+        "public: mail-only control moves to the not-shown note for a grant without mail");
+      const chip = page.locator(".tray-chip", { hasText: "RoleManagement" });
+      await page.locator("#tab-paste").click();
+      await page.fill("#paste", "Microsoft Graph\tRoleManagement.ReadWrite.Directory\tRead and write all directory RBAC settings\tDelegated\tAdmin consent\nTeamwork.Migrate.All");
+      await page.click("#analyze");
+      A(/Teamwork\.Migrate\.All/.test(await page.locator("#unrecognized").innerText()), "public: pasted unknown permission is listed");
+      A(/floor/.test(await page.locator("#results .verdict").innerText()), "public: verdict says it is a floor");
+      A((await chip.locator(".ptype").innerText()).trim() === "Deleg", "public: type column in the paste sets the chip to delegated");
+      A(/CONDITIONAL/.test(await page.locator("#results .verdict-badge").innerText()), "public: delegated RoleManagement is conditional");
+      await chip.locator(".ptype").click();          // delegated -> both
+      await page.click("#analyze");
+      A((await chip.locator(".ptype").innerText()).trim() === "Both" && /DIRECT/.test(await page.locator("#results .verdict-badge").innerText()),
+        "public: setting the type to both scores it as application (direct)");
+      await chip.locator(".ptype").click();          // both -> unknown
+      await page.click("#analyze");
+      A(/DIRECT/.test(await page.locator("#results .verdict-badge").innerText()) && /Scored as application/.test(await page.locator("#results .verdict").innerText()),
+        "public: clearing the type scores it as application and says so");
+      A(await page.locator("#results details.hidden-note").count() === 0 || !(await page.locator("#results details.hidden-note").getAttribute("open")),
+        "public: hidden controls start collapsed");
       A(log.csp.length === 0 && log.errors.length === 0, `public: no CSP violations or page errors${[...log.csp, ...log.errors].slice(0, 2).map(x => "\n       " + x).join("")}`);
       A(log.requests.length === 0, "public: no network requests");
       await ctx.close();

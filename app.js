@@ -43,6 +43,8 @@ const HOT_REACH = new Set(["roles","app-permissions","app-credentials","auth-met
 
 // ---- state ----
 let selected = new Set();
+let permTypes = {};               // KB permission id -> "application" | "delegated" | "both" (single-app input)
+let unrecognized = [];            // pasted permission-like tokens the KB doesn't know (shown, never scored)
 let inputMode = "pick";
 let audience = "tech";
 let ctrlSort = "effort";
@@ -55,13 +57,94 @@ let reportBrand = { preparedFor: "", preparedBy: "", title: "" };
 // ============================================================================
 // SHARED ANALYSIS ENGINE
 // ============================================================================
-function analyzeApp(perms, roles, appType) {
-  const all = [...perms, ...roles];
+// ---- permission types: application vs delegated ----
+// An application permission acts as the app itself, on everything in the tenant. A
+// delegated permission acts as the signed-in user and reaches only what that user
+// can, so an escalation through it depends on who signed in. A KB entry with a
+// single `types` value fixes the type; otherwise it comes from the input
+// ("application" | "delegated" | "both"), or stays "unknown" and is scored as
+// application (worst case, and said so).
+const DELEGATED_DEPENDS = "Delegated grant: it acts as the signed-in user, so this path needs that user to already hold the rights it uses, for example the admin who completed onboarding.";
+function permType(p, given) {
+  if (p.types && p.types.length === 1) return p.types[0];
+  return given || "unknown";
+}
+function isMinimal(p) { return (p.tags || []).includes("minimal"); }
+
+// Combinations (KB: COMBINATIONS) that the granted permissions complete.
+function matchCombos(perms, typeOf) {
+  const have = new Set(perms.map(p => p.id));
+  const out = [];
+  COMBINATIONS.forEach(c => {
+    const steps = [];
+    for (const need of c.needs) {
+      let ids = need.any.filter(id => have.has(id));
+      if (need.as === "delegated") ids = ids.filter(id => typeOf[id] !== "application");
+      if (!ids.length) return;
+      steps.push({ does: need.does, ids,
+        asUser: need.as === "delegated" || ids.every(id => typeOf[id] === "delegated"),
+        assumed: ids.some(id => typeOf[id] === "unknown") });
+    }
+    out.push({ id: c.id, kind: c.kind, name: c.name, plain: c.plain, respond: c.respond, steps,
+      dependsOnUser: steps.some(s => s.asUser), dependsOn: c.dependsOn || DELEGATED_DEPENDS,
+      assumed: steps.some(s => s.assumed) });
+  });
+  return out;
+}
+
+// What a control's or vendor question's `when` can match against, unioned over one
+// or more analyses (the tenant report asks across every app). typeUnknown can only be
+// true for single-app input: tenant exports always say which grants are delegated.
+function matchContext(analyses) {
+  const ctx = { permIds: new Set(), tags: new Set(), combos: new Set(), refreshToken: false, typeUnknown: false };
+  analyses.forEach(a => {
+    a.perms.forEach(p => { ctx.permIds.add(p.id); (p.tags || []).forEach(t => ctx.tags.add(t)); if (p.refreshToken) ctx.refreshToken = true; });
+    a.combos.forEach(c => ctx.combos.add(c.id));
+    if (a.typeUnknown.length) ctx.typeUnknown = true;
+  });
+  return ctx;
+}
+function whenMatches(w, ctx) {
+  if (!w) return true;
+  return (w.perms || []).some(id => ctx.permIds.has(id))
+    || (w.tags || []).some(t => ctx.tags.has(t))
+    || (w.combos || []).some(id => ctx.combos.has(id))
+    || (!!w.refreshToken && ctx.refreshToken)
+    || (!!w.typeUnknown && ctx.typeUnknown);
+}
+// Controls for an app type, split into those that apply to this grant and those
+// hidden because nothing in it matches their `when`.
+function controlsFor(ctx, isVendor) {
+  const forType = CONTROLS.filter(c => isVendor ? c.appliesVendor : c.appliesSingle);
+  return { list: forType.filter(c => whenMatches(c.when, ctx)), hidden: forType.filter(c => !whenMatches(c.when, ctx)),
+    notApplicable: CONTROLS.filter(c => (isVendor ? !c.appliesVendor : !c.appliesSingle) && whenMatches(c.when, ctx)) };
+}
+function vendorQuestionsFor(ctx) {
+  return VENDOR_QUESTIONS.filter(q => typeof q === "string" || whenMatches(q.when, ctx)).map(q => typeof q === "string" ? q : q.text);
+}
+
+// opts.types: { permId: "application" | "delegated" | "both" }; opts.unrecognized:
+// input tokens that matched nothing in the knowledge base (shown, never scored).
+function analyzeApp(perms, roles, appType, opts) {
+  opts = opts || {};
+  const given = opts.types || {};
+  const typeOf = {};
+  perms.forEach(p => { typeOf[p.id] = permType(p, given[p.id]); });
   let sev = "none";
   const directReasons = [], condReasons = [];
-  all.forEach(item => {
+  perms.forEach(item => {
     // selfEscalates: rated Indirect upstream, but the extra step is granting itself a
     // Direct permission, which needs nothing in the tenant. Both modes treat it as direct.
+    const escalates = item.escalation === "direct" || item.selfEscalates;
+    if (typeOf[item.id] === "delegated" && (escalates || item.escalation === "conditional")) {
+      // Delegated: bounded by the signed-in user, so never stronger than conditional.
+      condReasons.push(Object.assign({}, item, { escalation: "conditional", delegated: true,
+        conditionalOn: item.conditionalOn ? `${item.conditionalOn} ${DELEGATED_DEPENDS}` : DELEGATED_DEPENDS }));
+    }
+    else if (escalates) directReasons.push(item);
+    else if (item.escalation === "conditional") condReasons.push(item);
+  });
+  roles.forEach(item => {
     if (item.escalation === "direct" || item.selfEscalates) directReasons.push(item);
     else if (item.escalation === "conditional") condReasons.push(item);
   });
@@ -73,7 +156,22 @@ function analyzeApp(perms, roles, appType) {
   roles.forEach(r => { if (r.tier === 1) ["directory","users","groups","apps","roles","mail","files"].forEach(x => { reads.add(x); writes.add(x); }); });
 
   const hasStealthyRead = perms.some(p => (p.tags||[]).includes("stealthy") || (p.tags||[]).includes("directory-read"));
-  return { appType, perms, roles, all, sev, directReasons, condReasons, reads, writes, hasStealthyRead };
+
+  // Type findings. assumedApp: escalating permissions scored as application only
+  // because their type wasn't given (delegated would make them conditional).
+  const typeUnknown = perms.filter(p => typeOf[p.id] === "unknown" && !isMinimal(p));
+  const assumedApp = directReasons.filter(r => typeOf[r.id] === "unknown");
+  const delegated = perms.filter(p => typeOf[p.id] === "delegated" && !isMinimal(p));
+  // A refresh token carries every delegated scope; unknown-type scopes may be among them.
+  const refreshToken = perms.some(p => p.refreshToken);
+  const tokenScopes = refreshToken ? perms.filter(p => !isMinimal(p) && (typeOf[p.id] === "delegated" || typeOf[p.id] === "both" || typeOf[p.id] === "unknown")) : [];
+  const combos = matchCombos(perms, typeOf);
+  const unrecognized = (opts.unrecognized || []).slice();
+
+  const a = { appType, perms, roles, sev, directReasons, condReasons, reads, writes, hasStealthyRead,
+    typeOf, typeUnknown, assumedApp, delegated, refreshToken, tokenScopes, combos, unrecognized };
+  a.ctx = matchContext([a]);
+  return a;
 }
 
 // True when every Direct reason is an availability (lockout) permission.
@@ -113,6 +211,8 @@ function renderPresets() {
 function applyPreset(i) {
   const pre = VENDOR_PRESETS[i];
   selected = new Set([...pre.permissions, ...pre.roles].map(s => s.toLowerCase()));
+  permTypes = Object.assign({}, pre.types || {});
+  unrecognized = [];
   document.querySelector(`input[name=apptype][value="${pre.appType}"]`).checked = true;
   renderPickList(); renderTray();
 }
@@ -143,37 +243,98 @@ function renderPickList() {
     host.appendChild(row);
   });
 }
+const TYPE_CYCLE = { unknown: "application", application: "delegated", delegated: "both", both: "unknown" };
+const TYPE_SHORT = { application: "App", delegated: "Deleg", both: "Both", unknown: "Type?" };
+const TYPE_TITLE = {
+  application: "Application permission: the app acts as itself, on the whole tenant.",
+  delegated: "Delegated permission: the app acts as the signed-in user and reaches only what they can.",
+  both: "Granted as both application and delegated. Scored as application.",
+  unknown: "Type not given, so it is scored as an application permission (worst case). Click to set it.",
+};
 function renderTray() {
   const host = document.getElementById("tray");
   host.innerHTML = "";
   [...selected].forEach(id => {
-    const item = PERM_BY_ID[id] || ROLE_BY_ID[id];
+    const perm = PERM_BY_ID[id];
+    const item = perm || ROLE_BY_ID[id];
     const label = item ? item.id : id;
     const chip = document.createElement("span");
     chip.className = "tray-chip";
-    chip.innerHTML = `<span>${escapeHtml(label)}</span><button class="x" aria-label="Remove ${escapeHtml(label)}">×</button>`;
+    let typeBtn = "";
+    if (perm) {
+      const t = permType(perm, permTypes[perm.id]);
+      const fixed = perm.types && perm.types.length === 1;
+      typeBtn = `<button class="ptype ptype-${t}" ${fixed ? "disabled" : ""} title="${escapeHtml(fixed ? `Always ${t}.` : TYPE_TITLE[t])}" aria-label="Permission type for ${escapeHtml(label)}: ${t}">${TYPE_SHORT[t]}</button>`;
+    }
+    chip.innerHTML = `<span>${escapeHtml(label)}</span>${typeBtn}<button class="x" aria-label="Remove ${escapeHtml(label)}">×</button>`;
     chip.querySelector(".x").addEventListener("click", () => { selected.delete(id); renderTray(); renderPickList(); });
+    const tb = chip.querySelector(".ptype");
+    if (tb && !tb.disabled) tb.addEventListener("click", () => {
+      const next = TYPE_CYCLE[permType(perm, permTypes[perm.id])];
+      if (next === "unknown") delete permTypes[perm.id]; else permTypes[perm.id] = next;
+      renderTray();
+    });
     host.appendChild(chip);
   });
+  const un = $id("unrecognized");
+  if (un) {
+    un.hidden = unrecognized.length === 0;
+    un.innerHTML = unrecognized.length
+      ? `<b>Not in the knowledge base (${unrecognized.length}), so not scored:</b> ${unrecognized.map(t => `<code>${escapeHtml(t)}</code>`).join(" ")} <button class="unrec-x" aria-label="Dismiss the unrecognized list">dismiss</button>`
+      : "";
+    const ux = un.querySelector(".unrec-x");
+    if (ux) ux.addEventListener("click", () => { unrecognized = []; renderTray(); });
+  }
   document.getElementById("count").textContent = selected.size;
   document.getElementById("analyze").disabled = selected.size === 0;
 }
 
 // ---- single-app paste parsing ----
+// Permission-shaped tokens: dotted segments that each start with a capital letter
+// (Mail.Send, UserAuthMethod-TAP.ReadWrite.All). Used only to report what the KB
+// didn't recognize; nothing outside the KB is ever scored.
+const PERM_TOKEN_RE = /(?:^|[^A-Za-z0-9._-])([A-Z][A-Za-z0-9-]*(?:\.[A-Z][A-Za-z0-9-]*)+)(?=$|[^A-Za-z0-9._-])/g;
+// The Entra portal's permissions list puts the type in its own column, so a line
+// that names one permission and says Application or Delegated tells us its type.
+function typeFromLine(line, id) {
+  const rest = line.replace(new RegExp(escapeRe(id), "gi"), " ");
+  const app = /(^|[\s,;|"'])Application([\s,;|"']|$)/.test(rest);
+  const del = /(^|[\s,;|"'])Delegated([\s,;|"']|$)/.test(rest);
+  return app && del ? null : app ? "application" : del ? "delegated" : null;
+}
 function parsePaste() {
   const text = document.getElementById("paste").value;
   if (!text.trim()) return;
   const found = new Set();
+  const seenTypes = {};
+  const lines = text.split(/\r?\n/);
   PERMISSIONS.forEach(p => {
     const re = new RegExp("(^|[^A-Za-z0-9._])" + escapeRe(p.id) + "([^A-Za-z0-9._]|$)", "i");
-    if (re.test(text)) { found.add(p.id.toLowerCase()); return; }
-    if (p.guid && text.toLowerCase().includes(p.guid.toLowerCase())) found.add(p.id.toLowerCase());
+    const byGuid = p.guid && text.toLowerCase().includes(p.guid.toLowerCase());
+    if (!re.test(text) && !byGuid) return;
+    found.add(p.id.toLowerCase());
+    lines.forEach(line => {
+      if (!re.test(line)) return;
+      const t = typeFromLine(line, p.id);
+      if (t) (seenTypes[p.id] = seenTypes[p.id] || new Set()).add(t);
+    });
   });
   ROLES.forEach(r => {
     const re = new RegExp("(^|[^A-Za-z])" + escapeRe(r.id) + "([^A-Za-z]|$)", "i");
     if (re.test(text)) found.add(r.id.toLowerCase());
   });
-  if (!found.size) { alert("No known permissions or role names were recognized. Add them from 'Pick from list', or use Whole-tenant mode for a full JSON export."); return; }
+  Object.entries(seenTypes).forEach(([id, set]) => { permTypes[id] = set.size > 1 ? "both" : [...set][0]; });
+  const unknown = new Set(unrecognized);
+  for (const m of text.matchAll(PERM_TOKEN_RE)) {
+    if (/^(Microsoft|System|Windows|Azure)\./.test(m[1])) continue;   // module and namespace names, not permissions
+    if (!resolvePerm(m[1])) unknown.add(m[1]);
+  }
+  unrecognized = [...unknown].sort();
+  if (!found.size) {
+    renderTray();
+    alert("No known permissions or role names were recognized" + (unrecognized.length ? ` (${unrecognized.length} permission-like name(s) aren't in the knowledge base yet; they're listed under Selected)` : "") + ". Add them from 'Pick from list', or use Whole-tenant mode for a full JSON export.");
+    return;
+  }
   found.forEach(f => selected.add(f));
   renderTray(); switchInput("pick"); renderPickList();
 }
@@ -186,7 +347,7 @@ function analyze() {
   const appType = document.querySelector("input[name=apptype]:checked").value;
   const perms = [...selected].map(id => PERM_BY_ID[id]).filter(Boolean);
   const roles = [...selected].map(id => ROLE_BY_ID[id]).filter(Boolean);
-  const a = analyzeApp(perms, roles, appType);
+  const a = analyzeApp(perms, roles, appType, { types: permTypes, unrecognized });
   singleData = a;
   renderResults(a);
   document.getElementById("results").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -197,9 +358,11 @@ function renderResults(a) {
   R.innerHTML = "";
   R.appendChild(exportBar("single"));
   R.appendChild(verdictBlock(a));
+  if (a.combos.length) R.appendChild(combosBlock(a));
   R.appendChild(readoutBlock(a));
+  if (a.refreshToken || a.delegated.length || a.typeUnknown.length) R.appendChild(typesBlock(a));
   R.appendChild(controlsBlock(a));
-  if (a.appType === "multi-tenant") R.appendChild(vendorQuestionsBlock());
+  if (a.appType === "multi-tenant") R.appendChild(vendorQuestionsBlock(a));
   R.appendChild(disclaimerBlock());
 }
 
@@ -234,10 +397,88 @@ function verdictBlock(a) {
       Re-check whenever you add permissions. The known-path list grows as researchers publish new techniques,
       and a combination of “safe” permissions can still be abused.</div></div>`;
   }
+  if (a.sev === "none" && a.unrecognized.length) cfg.title = "No known takeover path from the permissions it recognized.";
   el.innerHTML = `<div class="verdict-head">
       <span class="verdict-badge">${cfg.badge}</span>
       <div><p class="v-title">${cfg.title}</p><p class="v-sub">${cfg.sub}</p></div>
-    </div>${why}`;
+    </div>${why}${verdictCaveats(a)}`;
+  return el;
+}
+
+// What the verdict could not account for. Stated beside the verdict, because an
+// incomplete result looks exactly like a complete one.
+function verdictCaveats(a) {
+  const notes = [];
+  if (a.unrecognized.length) {
+    const n = a.unrecognized.length;
+    notes.push(`<b>This verdict is a floor.</b> ${n} permission${n > 1 ? "s" : ""} in the paste ${n > 1 ? "aren't" : "isn't"} in the knowledge base and ${n > 1 ? "were" : "was"} not scored: ${a.unrecognized.map(t => `<code>${escapeHtml(t)}</code>`).join(" ")}. Review ${n > 1 ? "them" : "it"} by hand.`);
+  }
+  if (a.assumedApp.length) {
+    notes.push(`<b>Scored as application permissions</b> because their type wasn't given: ${a.assumedApp.map(r => `<code>${escapeHtml(r.id)}</code>`).join(" ")}. If ${a.assumedApp.length > 1 ? "they are" : "it is"} delegated, the path depends on who signed in. Set the type on each chip above.`);
+  }
+  if (a.sev !== "direct" && a.condReasons.some(r => r.delegated)) {
+    notes.push(`<b>Delegated escalation.</b> One or more Global-Admin-capable permissions are delegated, so the app can use them only with the rights of the signed-in user. If that user is an admin and the app holds a refresh token, treat this as a direct path.`);
+  }
+  return notes.length ? `<div class="verdict-caveats">${notes.map(n => `<div class="caveat">${n}</div>`).join("")}</div>` : "";
+}
+
+const COMBO_KIND = { persistence: "Persistence", destruction: "Destruction", fraud: "Fraud" };
+// Shared combination text. Raw strings: every caller escapes at render.
+function comboTitle(c) { return `${COMBO_KIND[c.kind] || c.kind}: ${c.name}`; }
+function comboUses(c) { return c.steps.map(st => st.ids.join(" or ")).join(" + "); }
+// One-line summary used by the tenant app detail and the tenant report.
+function comboSummaryHtml(c, mutedClass) {
+  return `<b>${escapeHtml(comboTitle(c))}.</b> ${escapeHtml(c.plain)} <span class="${mutedClass}">Uses ${escapeHtml(comboUses(c))}.` +
+    `${c.dependsOnUser ? " " + escapeHtml(c.dependsOn) : ""}</span>`;
+}
+// Step list used by the single-app view and the single-app report.
+function comboStepsHtml(c, codeIds) {
+  return c.steps.map(st => `<li>${escapeHtml(st.does)}: ${codeIds
+    ? st.ids.map(id => `<code>${escapeHtml(id)}</code>`).join(" or ") + (st.asUser ? ` <span class="muted">(as the signed-in user)</span>` : "")
+    : escapeHtml(st.ids.join(" or "))}</li>`).join("");
+}
+function comboStatus(c) {
+  return c.dependsOnUser ? "depends on who signed in" : "possible with this grant";
+}
+function combosBlock(a) {
+  const el = document.createElement("div");
+  el.className = "combos";
+  const cards = a.combos.map(c => {
+    const steps = comboStepsHtml(c, true);
+    const dep = c.dependsOnUser ? `<div class="combo-dep">${escapeHtml(c.dependsOn)}</div>` : "";
+    const assumed = c.assumed && !c.dependsOnUser ? `<div class="combo-dep">Some types weren't given, so they're assumed to be application permissions. If they're delegated, this depends on who signed in.</div>` : "";
+    return `<div class="combo ${c.dependsOnUser ? "dep" : ""}">
+      <div class="combo-head"><span class="combo-kind">${COMBO_KIND[c.kind] || escapeHtml(c.kind)}</span><span class="combo-name">${escapeHtml(c.name)}</span><span class="combo-status">${comboStatus(c)}</span></div>
+      <p class="combo-plain">${escapeHtml(c.plain)}</p>
+      <ul class="combo-steps">${steps}</ul>${dep}${assumed}
+      ${c.respond ? `<div class="combo-respond">${escapeHtml(c.respond)}</div>` : ""}
+    </div>`;
+  }).join("");
+  el.innerHTML = `<h3>Dangerous combinations</h3>
+    <p class="csub">No single permission below does this, but together they do. These don't reach Global Admin, so they don't change the verdict above. They are what an attacker would do with this credential instead.</p>${cards}`;
+  return el;
+}
+
+function typesBlock(a) {
+  const el = document.createElement("div");
+  el.className = "types-sec";
+  let h = `<h3>Delegated, application, and refresh tokens</h3>`;
+  if (a.refreshToken) {
+    const known = a.tokenScopes.filter(p => a.typeOf[p.id] !== "unknown");
+    const unknownN = a.tokenScopes.length - known.length;
+    const carries = (known.length ? known.map(p => `<code>${escapeHtml(p.id)}</code>`).join(" ") : "") +
+      (unknownN ? `${known.length ? ", plus " : ""}any of the ${unknownN} permission${unknownN > 1 ? "s" : ""} below whose type wasn't given` : "");
+    h += `<div class="caveat"><b>The app keeps a refresh token</b> (<code>offline_access</code>). It can act as whoever signed in or consented, without them present, for as long as the token stays valid.` +
+      (a.tokenScopes.length ? ` That token carries ${carries}.` : ` No other delegated scopes were found, so it adds little on its own.`) +
+      ` Find out whose account that is, which roles it holds, and what happens when it's disabled.</div>`;
+  }
+  if (a.delegated.length) {
+    h += `<div class="caveat"><b>Delegated (${a.delegated.length}):</b> ${a.delegated.map(p => `<code>${escapeHtml(p.id)}</code>`).join(" ")}. These act as the signed-in user and reach only what that user can, so their reach above is a ceiling.</div>`;
+  }
+  if (a.typeUnknown.length) {
+    h += `<div class="caveat"><b>Type not given (${a.typeUnknown.length}):</b> ${a.typeUnknown.map(p => `<code>${escapeHtml(p.id)}</code>`).join(" ")}. Scored as application permissions, the worst case. The Entra portal shows the type on the enterprise app's Permissions page; paste that list to fill it in.</div>`;
+  }
+  el.innerHTML = h;
   return el;
 }
 
@@ -290,8 +531,7 @@ function controlsBlock(a) {
   const el = document.createElement("div");
   el.className = "controls-sec";
   const isVendor = a.appType === "multi-tenant";
-  let list = CONTROLS.filter(c => isVendor ? c.appliesVendor : c.appliesSingle);
-  let notApplicable = CONTROLS.filter(c => isVendor ? !c.appliesVendor : !c.appliesSingle);
+  const { list, hidden, notApplicable } = controlsFor(a.ctx, isVendor);
   const sorters = {
     effort: (x,y) => x.effort - y.effort || licRank(x.license) - licRank(y.license),
     license: (x,y) => licRank(x.license) - licRank(y.license) || x.effort - y.effort,
@@ -302,6 +542,8 @@ function controlsBlock(a) {
   let naRows = notApplicable.length
     ? `<div style="margin-top:16px;font-size:12.5px;color:var(--text-faint);font-weight:600">Won't help for a ${isVendor?"vendor":"single-tenant"} app like this:</div>` +
       notApplicable.sort(sorters.effort).map(c => ctrlRow(c, true)).join("") : "";
+  if (hidden.length) naRows += `<details class="hidden-note"><summary>${hidden.length} more control${hidden.length > 1 ? "s" : ""} not shown: nothing in this grant needs ${hidden.length > 1 ? "them" : "it"}</summary>` +
+    `<ul>${hidden.map(c => `<li>${escapeHtml(c.name)}</li>`).join("")}</ul></details>`;
   el.innerHTML = `<h3>Compensating controls</h3>
     <p class="csub">Ranked for a <b style="color:var(--text)">${isVendor ? "vendor (multi-tenant)" : "single-tenant"}</b> app. Tap any control for the how and the catch.</p>
     <div class="ctrl-filters"><span class="fl">Sort by:</span>
@@ -332,12 +574,12 @@ function ctrlRow(c, na) {
 function licRank(l){ return l==="Free"?0 : l.includes("P1")?1 : l.includes("P2")?2 : 3; }
 function stopRank(s){ return s==="Prevents"?0 : s==="Limits"?1 : 2; }
 
-function vendorQuestionsBlock() {
+function vendorQuestionsBlock(a) {
   const el = document.createElement("div");
   el.className = "vq";
   el.innerHTML = `<h3>Before you consent: ask the vendor</h3>
     <p class="vqs">You're about to trust this vendor's credential hygiene across your tenants. A stolen secret on their side is something you cannot rotate. Get these answers in writing first.</p>
-    <ul>${VENDOR_QUESTIONS.map(q => `<li>${q}</li>`).join("")}</ul>`;
+    <ul>${vendorQuestionsFor(a.ctx).map(q => `<li>${escapeHtml(q)}</li>`).join("")}</ul>`;
   return el;
 }
 function disclaimerBlock() {
@@ -477,8 +719,18 @@ function analyzeTenant(raw, opts) {
     sp.roleObjsEligible = dedupBy((sp.eligibleRoleTokens||[]).map(resolveRole).filter(Boolean), r => r.id);
     sp.perms = dedupBy(sp.perms, p => p.id);
     sp.roleObjs = dedupBy(sp.roleObjs, r => r.id);
-    sp.unknownCount = (sp.permTokens.length + sp.delegTokens.length) - sp.perms.length;
-    sp.analysis = analyzeApp(sp.perms, sp.roleObjs, sp.appType);
+    // The export says which grants are application (appRoleAssignments) and which
+    // are delegated (oauth2PermissionGrants), so nothing here is "unknown".
+    const appIds = new Set(sp.permTokens.map(resolvePerm).filter(Boolean).map(p => p.id));
+    const delIds = new Set(sp.delegTokens.map(resolvePerm).filter(Boolean).map(p => p.id));
+    sp.permTypes = {};
+    sp.perms.forEach(p => { sp.permTypes[p.id] = appIds.has(p.id) && delIds.has(p.id) ? "both" : appIds.has(p.id) ? "application" : "delegated"; });
+    // Only application grants act on their own: delegated ones are bounded by the
+    // signed-in user, so they never drive a backdoor or group edge.
+    sp.appPerms = sp.perms.filter(p => permType(p, sp.permTypes[p.id]) !== "delegated");
+    sp.unknownTokens = [...new Set(sp.permTokens.concat(sp.delegTokens).map(t => String(t).trim()).filter(t => t && !resolvePerm(t)))];
+    sp.unknownCount = sp.unknownTokens.length;
+    sp.analysis = analyzeApp(sp.perms, sp.roleObjs, sp.appType, { types: sp.permTypes, unrecognized: sp.unknownTokens });
 
     const permIds = new Set(sp.perms.map(p => p.id));
     const roleIds = new Set(sp.roleObjs.map(r => r.id));
@@ -490,7 +742,7 @@ function analyzeTenant(raw, opts) {
     // ---- group-write capability (BloodHound post-processing rules) ----
     // Plain group-write perms reach ONLY non-role-assignable groups.
     sp.canWriteOpenGroups =
-      sp.perms.concat(sp.roleObjs).some(x => x.writesOpenGroups);
+      sp.appPerms.concat(sp.roleObjs).some(x => x.writesOpenGroups);
     // RoleManagement.ReadWrite.Directory reaches ALL groups incl. role-assignable
     // (but it's already a direct GA escalator, so it doesn't need the group path).
 
@@ -512,22 +764,22 @@ function analyzeTenant(raw, opts) {
 
     // base: reaches Global Admin on its own (tenant-independent + already-held group roles)?
     sp.baseGA = sp.analysis.sev === "direct"
-      || sp.perms.some(p => p.selfEscalates)          // grants itself a Direct permission
+      || sp.appPerms.some(p => p.selfEscalates)       // grants itself a Direct permission
       || !!sp.memberPrivGroup                  // already a member of a GA-carrying group
       || !!sp.ownsPrivGroup;                   // owns a GA-carrying group -> can add itself
     sp.reachesGA = sp.baseGA;
     // Direct only through lockout (availability) permissions: Global-Admin-level
     // impact, not Global Admin's privileges. Anything else that reaches GA wins.
     sp.lockoutOnly = sp.baseGA && isLockoutOnly(sp.analysis)
-      && !sp.perms.some(p => p.selfEscalates) && !sp.memberPrivGroup && !sp.ownsPrivGroup;
+      && !sp.appPerms.some(p => p.selfEscalates) && !sp.memberPrivGroup && !sp.ownsPrivGroup;
     sp.gaProof = null;
     sp.groupProof = null;
     if (sp.memberPrivGroup) sp.groupProof = { group: sp.memberPrivGroup, how: "is already a member of" };
     else if (sp.ownsPrivGroup) sp.groupProof = { group: sp.ownsPrivGroup, how: "owns (can add itself to)" };
 
     // app-credential backdoor capability
-    sp.canModAll = sp.perms.concat(sp.roleObjs).some(x => x.plantsCredentials === "any");
-    sp.canModOwned = sp.perms.some(p => p.plantsCredentials === "owned");
+    sp.canModAll = sp.appPerms.concat(sp.roleObjs).some(x => x.plantsCredentials === "any");
+    sp.canModOwned = sp.appPerms.some(p => p.plantsCredentials === "owned");
 
     sp.credFlags = credentialFlags(sp, now, sinceTs);
   });
@@ -599,7 +851,7 @@ function analyzeTenant(raw, opts) {
   sps.forEach(sp => {
     if (sp.reachesGA) {
       sp.finalSev = "direct";
-      const selfDirect = sp.analysis.sev === "direct" || sp.perms.some(p => p.selfEscalates);
+      const selfDirect = sp.analysis.sev === "direct" || sp.appPerms.some(p => p.selfEscalates);
       // "confirmedViaChain" means proven by the app-credential backdoor path specifically
       sp.confirmedViaChain = !selfDirect && !!sp.gaProof;
       // group-confirmed is tracked separately via sp.groupProof
@@ -649,6 +901,9 @@ function analyzeTenant(raw, opts) {
     haveGroupData,
     groupCount: (groups || []).length,
     privGroups: (groups || []).filter(g => g.rolePrivileged).length,
+    combos: sps.filter(s => s.analysis.combos.length).length,
+    refreshTokens: sps.filter(s => s.analysis.refreshToken && s.analysis.tokenScopes.length).length,
+    unknownPerms: sps.reduce((n, s) => n + s.unknownCount, 0),
   };
 
   // Gaps in the export that switch checks off. Say so where results are shown,
@@ -761,6 +1016,8 @@ function scoreApp(sp) {
   s += highFlags * 25 + ((sp.credFlags||[]).length - highFlags) * 8;
   if (sp.ownerFindings && sp.ownerFindings.length) s += 6;
   if (sp.analysis.writes.size) s += sp.analysis.writes.size;
+  (sp.analysis.combos || []).forEach(c => { s += c.dependsOnUser ? 5 : 12; });
+  if (sp.analysis.refreshToken && sp.analysis.tokenScopes.length) s += 4;
   if (!sp.enabled) s -= 30;                            // disabled apps are lower priority
   return s;
 }
@@ -809,6 +1066,9 @@ function rollupBlock(d) {
       ${stat(r.conditional, "conditional (unverified)", r.conditional ? "warn" : "")}
       ${stat(r.withRoles, "hold a directory role", r.withRoles ? "warn" : "")}
       ${stat(r.suspCreds, "credential concerns", r.suspCreds ? "warn" : "")}
+      ${stat(r.combos, "dangerous combinations", r.combos ? "warn" : "")}
+      ${r.refreshTokens ? stat(r.refreshTokens, "hold refresh tokens for delegated scopes", "warn") : ""}
+      ${r.unknownPerms ? stat(r.unknownPerms, "permissions not in the knowledge base (unscored)", "warn") : ""}
       ${groupStats}
       ${stat(r.vendor, "vendor (multi-tenant)")}
       ${stat(r.own, "your own apps")}
@@ -870,6 +1130,8 @@ function appRow(sp) {
   if (hasCrossTenantCred(sp)) badges.push(`<span class="abadge cred">cross-tenant cred</span>`);
   else if (sp.credFlags.length) badges.push(`<span class="abadge cred">cred flag</span>`);
   if (sp.ownerFindings && sp.ownerFindings.length) badges.push(`<span class="abadge owner">human owner</span>`);
+  if (sp.analysis.combos.length) badges.push(`<span class="abadge cred">${sp.analysis.combos.length} combination${sp.analysis.combos.length > 1 ? "s" : ""}</span>`);
+  if (sp.unknownCount) badges.push(`<span class="abadge disabled">${sp.unknownCount} unscored</span>`);
 
   return `<div class="app-row sev-${sev}">
     <div class="app-row-head" role="button" aria-expanded="false" tabindex="0">
@@ -902,7 +1164,7 @@ function appDetail(sp) {
       html += proofChain(sp);
     } else {
       const reasons = sp.analysis.directReasons.length ? sp.analysis.directReasons
-        : sp.perms.filter(p => p.selfEscalates);
+        : sp.appPerms.filter(p => p.selfEscalates);
       html += `<div style="font-size:12.5px;color:var(--text-dim)">`;
       reasons.slice(0,4).forEach(r => { html += `• <code style="font-family:var(--mono);color:var(--text)">${r.id}</code>: ${r.escalationNote || r.plain}<br>`; });
       if (sp.roleObjs.some(r=>r.escalation==="direct")) sp.roleObjs.filter(r=>r.escalation==="direct").forEach(r => html += `• role <code style="font-family:var(--mono);color:var(--text)">${r.id}</code>: ${r.escalationNote}<br>`);
@@ -927,6 +1189,21 @@ function appDetail(sp) {
     html += `<div class="sec-t">Data &amp; control it can reach</div><div class="mini-reach">`;
     [...cats].forEach(c => { const lab = REACH_LABELS[c]; if (lab) html += `<span class="mini-chip ${HOT_REACH.has(c)?"hot":""}">${lab.name}</span>`; });
     html += `</div>`;
+  }
+
+  // 2b. dangerous combinations
+  if (sp.analysis.combos.length) {
+    html += `<div class="sec-t">Dangerous combinations</div>`;
+    sp.analysis.combos.forEach(c => {
+      html += `<div class="cred-line det-combo"><span class="cf ${c.dependsOnUser ? "cf-med" : "cf-high"}">${c.dependsOnUser ? "~" : "!"}</span><span>${comboSummaryHtml(c, "det-faint")}</span></div>`;
+    });
+  }
+
+  // 2c. delegated grants and refresh tokens
+  const deleg = sp.perms.filter(p => sp.permTypes[p.id] !== "application" && !isMinimal(p));
+  if (deleg.length) {
+    html += `<div class="sec-t">Delegated grants</div><div class="det-text">${deleg.map(p => `<code class="det-code">${escapeHtml(p.id)}</code>`).join(" · ")}. These act as the signed-in user and reach only what that user can, so they don't drive the escalation chain on their own.` +
+      (sp.analysis.refreshToken ? ` The grant includes <code class="det-code">offline_access</code>: the app can hold a refresh token for whoever signed in and use these scopes without them present. Find out whose account that is and which roles it holds.` : "") + `</div>`;
   }
 
   // 3. roles (active + PIM-eligible) and owners
@@ -958,7 +1235,7 @@ function appDetail(sp) {
       <div class="perm-dump">${sp.perms.map(p => p.id).join(" · ")}</div>`;
   }
   if (sp.unknownCount > 0) {
-    html += `<div style="font-size:11.5px;color:var(--text-faint);margin-top:8px">${sp.unknownCount} permission(s) weren't in the knowledge base and were skipped. A full audit should review those too.</div>`;
+    html += `<div class="det-unscored">${sp.unknownCount} permission(s) aren't in the knowledge base and were not scored, so this verdict is a floor: ${sp.unknownTokens.map(t => `<code class="det-code">${escapeHtml(t)}</code>`).join(" · ")}. Review them by hand.</div>`;
   }
   return html;
 }
@@ -1513,7 +1790,8 @@ function reportSingle(title) {
     t: "Every account can be locked out.", s: "No path to Global Admin's privileges, but it can block or remove every account, break-glass included: Global-Admin-level impact on availability." });
   const typeLabel = a.appType === "multi-tenant" ? "Vendor (multi-tenant)" : "Single-tenant (your own)";
   let html = reportHead(title);
-  html += reportHeader(title, `<b>Scope:</b> a single ${typeLabel} application · ${a.perms.length} permission(s), ${a.roles.length} directory role(s) analyzed`);
+  html += reportHeader(title, `<b>Scope:</b> a single ${typeLabel} application · ${a.perms.length} permission(s), ${a.roles.length} directory role(s) analyzed` +
+    (a.unrecognized.length ? ` · <b>${a.unrecognized.length} not in the knowledge base (not scored)</b>` : ""));
 
   // exec summary
   const reach = [...new Set([...a.reads, ...a.writes])].filter(c => c !== "self").map(c => (REACH_LABELS[c]||{}).name).filter(Boolean);
@@ -1531,6 +1809,33 @@ function reportSingle(title) {
     reasons.slice(0,8).forEach(r => html += `<li><b>${escapeHtml(r.id)}</b>: ${escapeHtml(r.escalationNote || r.plain)}${r.conditionalOn?` <span class="muted">(depends on: ${escapeHtml(r.conditionalOn)})</span>`:""}</li>`);
     html += `</ul>`;
   }
+  if (a.unrecognized.length) {
+    html += `<p style="border-left:3px solid var(--amber);background:var(--amberbg);padding:8px 12px"><b>This verdict is a floor.</b> These permissions aren't in the knowledge base and were not scored: ${a.unrecognized.map(escapeHtml).join(", ")}. Review them by hand.</p>`;
+  }
+  if (a.assumedApp.length) {
+    html += `<p style="border-left:3px solid var(--amber);background:var(--amberbg);padding:8px 12px"><b>Permission type assumed.</b> ${a.assumedApp.map(r => escapeHtml(r.id)).join(", ")} ${a.assumedApp.length > 1 ? "were" : "was"} scored as application permissions because the type wasn't given. If delegated, the path depends on who signed in.</p>`;
+  }
+
+  // combinations
+  if (a.combos.length) {
+    html += `<h2 class="sec">Dangerous combinations</h2><p class="muted">Capabilities no single permission gives. They don't reach Global Admin, so they don't change the verdict.</p>`;
+    a.combos.forEach(c => {
+      html += `<div class="finding ${c.dependsOnUser?"amber":"red"}"><b>${escapeHtml(comboTitle(c))}</b>${c.dependsOnUser ? ` <span class="muted">(depends on who signed in)</span>` : ""}<br>${escapeHtml(c.plain)}<ul style="margin:6px 0 0 18px;padding:0">` +
+        comboStepsHtml(c, false) + `</ul>` +
+        (c.dependsOnUser ? `<span class="muted">${escapeHtml(c.dependsOn)}</span><br>` : "") +
+        (c.respond ? `<span class="muted">${escapeHtml(c.respond)}</span>` : "") + `</div>`;
+    });
+  }
+
+  // permission types and refresh tokens
+  if (a.refreshToken || a.delegated.length || a.typeUnknown.length) {
+    html += `<h2 class="sec">Delegated, application, and refresh tokens</h2><ul class="clean">`;
+    if (a.refreshToken) html += `<li><b>Refresh token (offline_access).</b> The app can act as whoever signed in or consented, without them present, while the token stays valid.` +
+      (a.tokenScopes.length ? ` It carries ${escapeHtml(a.tokenScopes.map(p => p.id).join(", "))}.` : " No other delegated scopes were found.") + ` Confirm whose account it is, which roles it holds, and what happens when it's disabled.</li>`;
+    if (a.delegated.length) html += `<li><b>Delegated:</b> ${escapeHtml(a.delegated.map(p => p.id).join(", "))}. These reach only what the signed-in user can.</li>`;
+    if (a.typeUnknown.length) html += `<li><b>Type not given:</b> ${escapeHtml(a.typeUnknown.map(p => p.id).join(", "))}. Scored as application permissions, the worst case.</li>`;
+    html += `</ul>`;
+  }
 
   // blast radius
   if (reach.length) {
@@ -1545,13 +1850,13 @@ function reportSingle(title) {
 
   // controls
   const isVendor = a.appType === "multi-tenant";
-  const controls = CONTROLS.filter(c => isVendor ? c.appliesVendor : c.appliesSingle).sort((x,y)=>x.effort-y.effort||licRank(x.license)-licRank(y.license));
+  const controls = controlsFor(a.ctx, isVendor).list.sort((x,y)=>x.effort-y.effort||licRank(x.license)-licRank(y.license));
   html += `<h2 class="sec">Recommended compensating controls</h2>`;
   html += controlsTable(controls);
 
   if (isVendor) {
     html += `<h2 class="sec">Before you consent: questions for the vendor</h2><ul class="clean">` +
-      VENDOR_QUESTIONS.map(q => `<li>${escapeHtml(q)}</li>`).join("") + `</ul>`;
+      vendorQuestionsFor(a.ctx).map(q => `<li>${escapeHtml(q)}</li>`).join("") + `</ul>`;
   }
   html += reportFoot();
   return html;
@@ -1591,6 +1896,8 @@ function reportTenant(title) {
     ${rstat(r.conditional,"conditional",r.conditional?"amber":"")}
     ${rstat(r.withRoles,"hold a directory role",r.withRoles?"amber":"")}
     ${rstat(r.suspCreds,"credential concerns",r.suspCreds?"amber":"")}
+    ${rstat(r.combos,"dangerous combinations",r.combos?"amber":"")}
+    ${r.unknownPerms ? rstat(r.unknownPerms,"unscored permissions","amber") : ""}
     ${rstat(r.vendor,"vendor apps","")}
     ${rstat(r.own,"your own apps","")}
     ${rstat(r.disabled,"disabled","")}</div>`;
@@ -1605,7 +1912,7 @@ function reportTenant(title) {
       else if (sp.groupProof) { const g = sp.groupProof.group; why = `${sp.groupProof.how} the ${g.roleAssignable?"role-assignable ":""}group “${escapeHtml(g.name)}”, which holds a privileged role`; }
       else if (sp.gaViaOwnership && sp.gaProof) why = `owns the more privileged app “${escapeHtml(sp.gaProof.name)}” and can add a credential to it`;
       else if (sp.confirmedViaChain && sp.gaProof) why = `can plant a credential on the more privileged app “${escapeHtml(sp.gaProof.name)}” and inherit it`;
-      else { const rr = (sp.analysis.directReasons[0]||sp.perms.find(p => p.selfEscalates)); why = rr ? `holds ${escapeHtml(rr.id)}` : (sp.roleObjs.find(x=>x.escalation==="direct") ? `holds the ${escapeHtml(sp.roleObjs.find(x=>x.escalation==="direct").id)} role` : "holds a direct-escalation permission"); }
+      else { const rr = (sp.analysis.directReasons[0]||sp.appPerms.find(p => p.selfEscalates)); why = rr ? `holds ${escapeHtml(rr.id)}` : (sp.roleObjs.find(x=>x.escalation==="direct") ? `holds the ${escapeHtml(sp.roleObjs.find(x=>x.escalation==="direct").id)} role` : "holds a direct-escalation permission"); }
       html += `<div class="finding red"><b>${escapeHtml(sp.name)}</b> <span class="muted">(${sp.appType==="multi-tenant"?"vendor":"own"}${sp.enabled?"":", disabled"})</span>: ${why}.</div>`;
     });
   }
@@ -1622,6 +1929,21 @@ function reportTenant(title) {
     });
   }
 
+  // dangerous combinations
+  const comboApps = d.sps.filter(s => s.analysis.combos.length).sort((a,b)=>b.riskScore-a.riskScore);
+  if (comboApps.length) {
+    html += `<h2 class="sec">Dangerous combinations</h2><p class="muted">Capabilities no single permission gives. They don't reach Global Admin, so they don't change verdicts.</p>`;
+    comboApps.slice(0,15).forEach(sp => {
+      const red = sp.analysis.combos.some(c => !c.dependsOnUser);
+      html += `<div class="finding ${red?"red":"amber"}"><b>${escapeHtml(sp.name)}</b><ul style="margin:6px 0 0 18px;padding:0">` +
+        sp.analysis.combos.map(c => `<li>${comboSummaryHtml(c, "muted")}</li>`).join("") + `</ul></div>`;
+    });
+  }
+  if (r.unknownPerms) {
+    html += `<h2 class="sec">Permissions not scored</h2><p>${r.unknownPerms} permission(s) aren't in the knowledge base, so verdicts for these apps are a floor. Review them by hand.</p><ul class="clean">` +
+      d.sps.filter(s => s.unknownCount).map(s => `<li><b>${escapeHtml(s.name)}</b>: ${s.unknownTokens.map(escapeHtml).join(", ")}</li>`).join("") + `</ul>`;
+  }
+
   // full inventory
   html += `<h2 class="sec">Application inventory</h2>`;
   html += `<table><thead><tr><th>Application</th><th>Type</th><th>Verdict</th><th>Roles</th><th>Flags</th></tr></thead><tbody>`;
@@ -1629,6 +1951,7 @@ function reportTenant(title) {
     const v = sp.finalSev; const vl = v==="direct"?(sp.viaPim?"Global Admin (PIM-gated)":sp.lockoutOnly?"Lockout (Global-Admin-level impact)":"Global Admin"):v==="conditional"?"Conditional":"No known path";
     const flags = []; if (!sp.enabled) flags.push("disabled"); if (hasCrossTenantCred(sp)) flags.push("cross-tenant cred"); else if (sp.credFlags.length) flags.push("cred concern");
     if (sp.gaViaOwnership) flags.push("via ownership"); if (sp.ownerFindings && sp.ownerFindings.length) flags.push("human owner"); if (sp.groupProof) flags.push("via group"); if (sp.groupCleared) flags.push("group-cleared");
+    if (sp.analysis.combos.length) flags.push(`${sp.analysis.combos.length} combination(s)`); if (sp.unknownCount) flags.push(`${sp.unknownCount} unscored`);
     html += `<tr><td><b>${escapeHtml(sp.name)}</b><br><span class="muted" style="font-size:11px">${escapeHtml(sp.appId||"")}</span></td>` +
       `<td>${sp.appType==="multi-tenant"?"vendor":"own"}</td>` +
       `<td><span class="pill ${v}">${vl}</span></td>` +
@@ -1639,7 +1962,8 @@ function reportTenant(title) {
 
   // recommended actions
   html += `<h2 class="sec">Recommended actions</h2>`;
-  html += controlsTable(CONTROLS.filter(c=>c.appliesVendor||c.appliesSingle).sort((x,y)=>x.effort-y.effort||licRank(x.license)-licRank(y.license)).slice(0,10));
+  const tctx = matchContext(d.sps.map(s => s.analysis));
+  html += controlsTable(CONTROLS.filter(c=>(c.appliesVendor||c.appliesSingle) && whenMatches(c.when, tctx)).sort((x,y)=>x.effort-y.effort||licRank(x.license)-licRank(y.license)).slice(0,10));
   html += reportFoot();
   return html;
 }
