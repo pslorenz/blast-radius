@@ -273,5 +273,134 @@ const spOf = (d, id) => d.servicePrincipals.find(s => s.id === id);
   A(/Check not run\./.test(rep2) && /no tenantId/.test(rep2), "the report states that the cross-tenant checks did not run");
 }
 
+// ======================= v0.10: Teams coverage, combinations, controls, types =======================
+const run = code => vm.runInContext(code, sb);
+const analyze1 = (ids, opts, appType) => { sb.__ids = ids; sb.__opts = opts || {}; return run(`analyzeApp(__ids.map(resolvePerm).filter(Boolean), [], ${JSON.stringify(appType || "multi-tenant")}, __opts)`); };
+const preset = name => run("VENDOR_PRESETS").find(p => p.name.startsWith(name));
+const comboIds = a => a.combos.map(c => c.id).sort().join(",");
+const ctrlNames = a => run("controlsFor")(a.ctx, a.appType === "multi-tenant").list.map(c => c.name);
+
+// ---------- item 1: knowledge base covers the Teams grant; unknowns are named ----------
+{
+  const teams = ["Channel.Delete.All", "ChatMessage.Read.All", "ChatMember.ReadWrite.All", "TeamsAppInstallation.ReadWriteAndConsentForChat.All",
+    "TeamsAppInstallation.ReadWriteAndConsentForTeam.All", "TeamsAppInstallation.ReadWriteAndConsentForUser.All", "AppCatalog.ReadWrite.All",
+    "Chat.Read.All", "TeamMember.ReadWrite.All", "ChannelMember.ReadWrite.All", "Channel.Create", "Channel.ReadBasic.All", "Team.ReadBasic.All",
+    "Chat.Create", "AppCatalog.Read.All", "Domain.Read.All", "Organization.Read.All", "profile", "email"];
+  const missing = teams.filter(id => !run(`resolvePerm(${JSON.stringify(id)})`));
+  A(missing.length === 0, `Teams-integrated grant resolves fully${missing.map(x => "\n       missing: " + x).join("")}`);
+  // GUIDs from the Microsoft Graph permissions reference (application IDs)
+  const guids = { "Channel.Delete.All": "6a118a39-1227-45d4-af0c-ea7b40d210bc", "ChatMember.ReadWrite.All": "57257249-34ce-4810-a8a2-a03adf0c5693",
+    "TeamsAppInstallation.ReadWriteAndConsentForChat.All": "6e74eff9-4a21-45d6-bc03-3a20f61f8281", "AppCatalog.ReadWrite.All": "dc149144-f292-421e-b185-5953f2e98d7f" };
+  A(Object.entries(guids).every(([id, g]) => (run(`resolvePerm(${JSON.stringify(g)})`) || {}).id === id), "new Teams permissions resolve by GUID");
+  const dupGuid = run("PERMISSIONS.filter(p => p.guid)").map(p => p.guid.toLowerCase()).filter((g, i, arr) => arr.indexOf(g) !== i);
+  A(dupGuid.length === 0, `no two KB permissions share a GUID${dupGuid.map(g => "\n       " + g).join("")}`);
+  const dupId = run("PERMISSIONS").map(p => p.id.toLowerCase()).filter((g, i, arr) => arr.indexOf(g) !== i);
+  A(dupId.length === 0, `no duplicate KB permission ids${dupId.map(g => "\n       " + g).join("")}`);
+
+  // single-app paste: unknown permission-shaped names are kept and shown, never scored
+  run("selected = new Set(); permTypes = {}; unrecognized = [];");
+  sb.document.getElementById("paste").value = "Teamwork.Migrate.All\nMail.Send\nMicrosoft.Graph.Authentication\nnot.a.permission";
+  run("parsePaste()");
+  A(run("unrecognized.join(',')") === "Teamwork.Migrate.All", "paste keeps unrecognized permission names (and skips module and lowercase names)");
+  A(run("[...selected].join(',')") === "mail.send", "unrecognized names never enter the scored selection");
+  A(/Teamwork\.Migrate\.All/.test(sb.document.getElementById("unrecognized").innerHTML), "unrecognized names are listed under the selection");
+  const a = analyze1(["Mail.Send"], { unrecognized: ["Teamwork.Migrate.All"] });
+  A(a.unrecognized.length === 1, "analysis carries the unrecognized list");
+  A(/This verdict is a floor/.test(run("verdictCaveats")(a)), "verdict says it is a floor when permissions went unscored");
+  sb.__a = a; run("singleData = __a");
+  A(/not in the knowledge base \(not scored\)/.test(run("buildReportHTML('single')")) && /Teamwork\.Migrate\.All/.test(run("buildReportHTML('single')")),
+    "single-app report names the unscored permissions");
+
+  // tenant mode: unknown tokens are counted once and named
+  const r = variant(d => { const sp = spOf(d, "sp-0001"); sp.appRoles = (sp.appRoles || []).concat(["Teamwork.Migrate.All", "Teamwork.Migrate.All"]); sp.delegatedScopes = ["Mail.Send", "Bogus.Scope"]; });
+  const sp1 = get(r, "sp-0001");
+  A(sp1.unknownCount === 2 && sp1.unknownTokens.includes("Teamwork.Migrate.All") && sp1.unknownTokens.includes("Bogus.Scope"),
+    `tenant mode names each unknown token once (${sp1.unknownTokens.join(", ")})`);
+  A(r.roll.unknownPerms >= 2, "tenant rollup counts unscored permissions");
+  const sp1b = variant(d => { const sp = spOf(d, "sp-0001"); sp.delegatedScopes = (sp.appRoles || []).slice(); });
+  A(get(sp1b, "sp-0001").unknownCount === 0, "a permission granted as both application and delegated is not counted as unknown");
+}
+
+// ---------- item 2: combinations ----------
+{
+  const refs = run("COMBINATIONS").flatMap(c => c.needs.flatMap(n => n.any)).filter(id => !run(`resolvePerm(${JSON.stringify(id)})`));
+  A(refs.length === 0, `every combination names KB permissions${refs.map(x => "\n       " + x).join("")}`);
+  const help = preset("Teams-integrated helpdesk");
+  const h = analyze1(help.permissions, { types: help.types });
+  A(comboIds(h) === "content-destruction,planted-listener,teams-app-plant", `helpdesk preset completes three combinations (${comboIds(h)})`);
+  const plant = h.combos.find(c => c.id === "teams-app-plant");
+  A(plant.dependsOnUser === true && !plant.assumed, "Teams app plant via a delegated catalog grant depends on the signed-in user");
+  A(h.combos.find(c => c.id === "content-destruction").dependsOnUser === false, "files write + Channel.Delete.All (application) is a destruction combination outright");
+  A(h.sev === "conditional", `helpdesk preset verdict stays conditional (User.ReadWrite.All), combinations don't change it (${h.sev})`);
+  const appOnly = analyze1(["AppCatalog.ReadWrite.All", "TeamsAppInstallation.ReadWriteAndConsentForChat.All"], { types: { "AppCatalog.ReadWrite.All": "application" } });
+  A(!appOnly.combos.some(c => c.id === "teams-app-plant"), "an application-only catalog grant can't publish, so no Teams app plant");
+  const unk = analyze1(["AppCatalog.ReadWrite.All", "TeamsAppInstallation.ReadWriteAndConsentForChat.All"]);
+  A(unk.combos.some(c => c.id === "teams-app-plant" && c.assumed), "unknown catalog type counts as the worst case, marked assumed");
+  A(comboIds(analyze1(preset("Microsoft 365 backup").permissions)) === "", "backup preset completes no combination");
+  A(comboIds(analyze1(preset("Email signature").permissions)) === "thread-hijack", "mail tool preset: read + send completes the thread-hijack combination");
+  sb.__a = h; run("singleData = __a");
+  const rep = run("buildReportHTML('single')");
+  A(/Dangerous combinations/.test(rep) && /Plant a Teams app/.test(rep), "single-app report lists combinations");
+  const rt2 = variant(d => { spOf(d, "sp-0001").appRoles = ["Files.ReadWrite.All", "Channel.Delete.All"]; });
+  A(get(rt2, "sp-0001").analysis.combos.some(c => c.id === "content-destruction") && rt2.roll.combos >= 1, "tenant mode finds combinations and counts them");
+  A(get(rt2, "sp-0001").finalSev === "none", "a combination does not change a tenant verdict");
+}
+
+// ---------- item 3: controls appear only when the grant needs them ----------
+{
+  const help = preset("Teams-integrated helpdesk");
+  const h = analyze1(help.permissions, { types: help.types });
+  const hn = ctrlNames(h);
+  A(!hn.some(n => /Exchange RBAC/.test(n)), "no Exchange RBAC control for a grant with no mail permissions");
+  A(hn.some(n => /Teams app catalog/.test(n)) && hn.some(n => /dedicated account/.test(n)) && hn.some(n => /restore without this vendor/.test(n)),
+    "helpdesk grant gets the catalog, refresh-token and restore controls");
+  const b = analyze1(preset("Microsoft 365 backup").permissions);
+  A(ctrlNames(b).some(n => /Exchange RBAC/.test(n)), "backup grant (mail) keeps the Exchange RBAC control");
+  A(!ctrlNames(b).some(n => /Teams app catalog|dedicated account/.test(n)), "backup grant gets no Teams catalog or refresh-token control");
+  A(ctrlNames(analyze1(["Directory.Read.All"])).some(n => /Disable the app/.test(n)), "controls without a `when` always apply");
+  const qs = run("vendorQuestionsFor")(h.ctx);
+  A(qs.some(q => /refresh token/.test(q)) && qs.some(q => /resource-specific consent/.test(q)), "vendor questions follow the grant");
+  A(!run("vendorQuestionsFor")(b.ctx).some(q => /refresh token/.test(q)), "no refresh-token question without offline_access");
+  const kbIds = new Set(run("PERMISSIONS.map(p => p.id)")), comboSet = new Set(run("COMBINATIONS.map(c => c.id)"));
+  const badWhen = run("CONTROLS.concat(VENDOR_QUESTIONS.filter(q => typeof q === 'object'))").flatMap(c => c.when
+    ? (c.when.perms || []).filter(id => !kbIds.has(id)).concat((c.when.combos || []).filter(id => !comboSet.has(id))) : []);
+  A(badWhen.length === 0, `every control and question \`when\` names a KB permission or combination${badWhen.map(x => "\n       " + x).join("")}`);
+  sb.__a = h; run("singleData = __a");
+  A(!/Scope mailbox access with Exchange RBAC/.test(run("buildReportHTML('single')")), "single-app report leaves out controls the grant doesn't need");
+  const mailOnlyQs = run("vendorQuestionsFor")(analyze1(["Directory.Read.All"]).ctx);
+  A(!mailOnlyQs.some(q => /Sites\.Selected/.test(q)), "no scoped-mail/files question for a grant without mail or files");
+}
+
+// ---------- item 4: delegated vs application, offline_access ----------
+{
+  const d = analyze1(["RoleManagement.ReadWrite.Directory"], { types: { "RoleManagement.ReadWrite.Directory": "delegated" } });
+  A(d.sev === "conditional" && d.condReasons[0].delegated, "delegated RoleManagement.ReadWrite.Directory is conditional (bounded by the signed-in user)");
+  A(/Delegated escalation/.test(run("verdictCaveats")(d)), "verdict explains the delegated downgrade");
+  const u = analyze1(["RoleManagement.ReadWrite.Directory"]);
+  A(u.sev === "direct" && u.assumedApp.length === 1 && /Scored as application/.test(run("verdictCaveats")(u)), "unknown type is scored as application (worst case) and said so");
+  A(analyze1(["RoleManagement.ReadWrite.Directory"], { types: { "RoleManagement.ReadWrite.Directory": "both" } }).sev === "direct", "granted as both types => direct");
+  const fixed = analyze1(["ChatMessage.Read.All"], { types: { "ChatMessage.Read.All": "delegated" } });
+  A(fixed.typeOf["ChatMessage.Read.All"] === "application", "a permission Graph offers only as application ignores a delegated claim");
+  A(analyze1(["AppRoleAssignment.ReadWrite.All"], { types: { "AppRoleAssignment.ReadWrite.All": "delegated" } }).sev === "conditional", "delegated self-escalating permission is conditional");
+
+  const t = analyze1(["offline_access", "openid", "AppCatalog.ReadWrite.All", "User.Read.All"], { types: { "AppCatalog.ReadWrite.All": "delegated", "User.Read.All": "application" } });
+  A(t.refreshToken && t.tokenScopes.map(p => p.id).join() === "AppCatalog.ReadWrite.All", "refresh token carries the delegated scopes, not the application ones or sign-in scopes");
+  A(t.ctx.refreshToken && t.ctx.typeUnknown === false, "match context: refresh token yes, no unknown types");
+  A(analyze1(["Mail.Read"]).ctx.typeUnknown === true, "match context: unknown types flagged");
+
+  // tenant: delegated grants never drive the backdoor chain
+  const r = variant(dd => { const sp = spOf(dd, "sp-0002"); sp.delegatedScopes = (sp.appRoles || []).slice(); sp.appRoles = []; });
+  const sp2 = get(r, "sp-0002");
+  A(!sp2.canModAll && !sp2.confirmedViaChain && sp2.finalSev === "conditional",
+    `delegated Application.ReadWrite.All doesn't plant credentials in tenant mode (${sp2.finalSev})`);
+  const r2 = variant(dd => { spOf(dd, "sp-0003").delegatedScopes = (spOf(dd, "sp-0003").appRoles || []).slice(); spOf(dd, "sp-0003").appRoles = []; });
+  A(get(r2, "sp-0003").analysis.sev === "conditional", "delegated RoleManagement.ReadWrite.Directory is conditional in tenant mode");
+  const r3 = variant(dd => { spOf(dd, "sp-0001").delegatedScopes = ["offline_access", "Mail.Read"]; });
+  A(r3.roll.refreshTokens >= 1 && get(r3, "sp-0001").permTypes["Mail.Read"] === "delegated", "tenant mode counts apps holding refresh tokens for delegated scopes");
+  A(r.sps.every(s => s.analysis.typeUnknown.length === 0), "tenant exports leave no permission type unknown");
+  A(rt.roll.ga === analyzeFresh().roll.ga, "fixture verdicts are unchanged by the type split");
+}
+function analyzeFresh() { sb.__t2 = JSON.parse(JSON.stringify(tenant)); return run("analyzeTenant(__t2)"); }
+
 console.log(`\n${ok} passed, ${fail} failed`);
 process.exit(fail?1:0);

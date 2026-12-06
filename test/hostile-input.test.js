@@ -13,9 +13,10 @@
 // escapeHtml(escapeHtml(P)) (double-escaped, which shows readers "&amp;lt;" and means two
 // layers disagree about who escapes). Across the passes every payload visits every field.
 //
-// Tenant permission, role and scope strings are resolved through the knowledge base and
-// unknown ones are dropped, so they are injected as unknown entries and must not appear at
-// all. Unknown GDAP roles are shown on purpose, so those are checked for escaping instead.
+// Tenant role strings are resolved through the knowledge base and unknown ones are dropped,
+// so they are injected as unknown entries and must not appear at all. Unknown permissions
+// and delegated scopes (v0.10) and unknown GDAP roles are shown on purpose, so a reviewer
+// can see what wasn't scored; those are checked for escaping instead.
 const vm = require("vm"); const fs = require("fs"); const path = require("path");
 const ROOT = path.join(__dirname, "..");
 
@@ -46,7 +47,8 @@ const NASTY = ["__proto__", "constructor", "hasOwnProperty", "", " ", "\u202Eexe
 const MS_TENANT = "f8cdef31-a31e-4b4a-93e4-5f571e91255a";
 const NAME_KEYS = new Set(["displayName", "DisplayName", "name", "appDisplayName"]);
 const ID_KEYS = new Set(["id", "appId", "tenantId", "partnerTenantId", "appOwnerOrganizationId", "relationshipId", "accessContainerId"]);
-const KB_LISTS = new Set(["appRoles", "directoryRoles", "eligibleRoles"]);
+const KB_LISTS = new Set(["directoryRoles", "eligibleRoles"]);   // unknown entries dropped
+const SHOWN_LISTS = new Set(["appRoles"]);                         // unknown entries shown, escaped
 
 let seq = 0;
 const walk = (node, fn, key = "", p = "$") => {
@@ -73,14 +75,17 @@ function mutate(raw, offset, label) {
     if (ids.has(v) && ids.get(v)) { set(ids.get(v)); return; }
     if (NAME_KEYS.has(k)) { const [pid, mk] = pick(n++), t = `BRT${++seq}X`, P = mk(t); set(v + " " + P); issued.push({ t, P, pid, field: p, label }); }
   });
-  // unknown permission/role/scope entries: the KB must drop them before rendering
+  // unknown role entries: the KB must drop them before rendering. Unknown permissions and
+  // scopes are listed as "not scored", so they must be escaped exactly once.
   const unknown = [];
   (function addUnknown(node) {
     if (Array.isArray(node)) return node.forEach(addUnknown);
     if (!node || typeof node !== "object") return;
     for (const k of Object.keys(node)) {
       if (KB_LISTS.has(k) && Array.isArray(node[k])) { const [, mk] = pick(n++), t = `BRT${++seq}X`; node[k].push(mk(t)); unknown.push({ t, field: `unknown entry in ${k}`, label }); }
-      else if (k === "scope" && typeof node[k] === "string") { const t = `BRT${++seq}X`; node[k] += ` Evil.${t}<b>`; unknown.push({ t, field: "unknown delegated scope", label }); }
+      else if (SHOWN_LISTS.has(k) && Array.isArray(node[k])) { const [pid, mk] = pick(n++), t = `BRT${++seq}X`, P = mk(t); node[k].push(P); issued.push({ t, P, pid, field: `unknown entry in ${k}`, label }); }
+      // scopes are space-separated, so the payload is one space-free token
+      else if (k === "scope" && typeof node[k] === "string") { const t = `BRT${++seq}X`, P = `Evil.${t}<b>`; node[k] += ` ${P}`; issued.push({ t, P, pid: "scope-token", field: "unknown delegated scope", label }); }
       // GDAP roles not in the KB are shown by design (so a new role is visible), so they must be escaped
       else if (k === "roleDefinitionId" && typeof node[k] === "string") { const [pid, mk] = pick(n++), t = `BRT${++seq}X`, P = mk(t); node[k] = P; issued.push({ t, P, pid, field: "unknown GDAP roleDefinitionId", label }); }
       else addUnknown(node[k]);
@@ -128,7 +133,7 @@ for (const { f, kind, raw } of FIXTURES) {
   A(unescaped.length === 0, `${f}: no attacker string reaches HTML unescaped${show(unescaped)}`);
   A(doubled.length === 0, `${f}: no attacker string is escaped twice${show(doubled)}`);
   A(mangled.length === 0, `${f}: no attacker string is rendered partly escaped${show(mangled)}`);
-  A(leaked.length === 0, `${f}: unknown permissions/roles/scopes never rendered${show(leaked)}`);
+  A(leaked.length === 0, `${f}: unknown directory roles never rendered${show(leaked)}`);
   A(seen.size > 0, `${f}: coverage, ${seen.size}/${all.size} injected fields rendered (escaped) somewhere`);
 }
 
@@ -166,6 +171,11 @@ for (const { f, kind, raw } of FIXTURES) {
   const sel = run("[...selected]");
   const known = new Set(run("PERMISSIONS.map(p=>p.id.toLowerCase()).concat(ROLES.map(r=>r.id.toLowerCase()))"));
   A(sel.length > 0 && sel.every(id => known.has(id)), `single-app paste admits only knowledge-base ids (${sel.join(", ")})`);
+  const unrec = run("unrecognized.slice()");
+  A(unrec.every(x => /^[A-Za-z0-9.-]+$/.test(x)), `unrecognized paste names are plain dotted tokens only (${unrec.length})`);
+  run("renderTray()");
+  const ul = (els.unrecognized || {}).innerHTML || "";
+  A(!/<(?!\/?(b|code|button)[ >])/i.test(ul) && !/\son[a-z]+=/i.test(ul), "the unrecognized list renders no markup from the paste");
 }
 
 // ---------- 5. the exported report is inert ----------

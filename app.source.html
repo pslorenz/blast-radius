@@ -185,6 +185,17 @@ h1 .sub { color: var(--text-faint); font-weight: 500; }
 .tray-chip .x { cursor: pointer; width: 17px; height: 17px; border-radius: 50%; display: grid; place-items: center;
   color: var(--text-faint); background: var(--panel-2); border: 0; font-size: 13px; line-height: 1; }
 .tray-chip .x:hover { color: var(--takeover); }
+.ptype { font: inherit; font-size: 10px; font-weight: 600; letter-spacing: 0.02em; padding: 1px 7px; border-radius: 10px;
+  cursor: pointer; border: 1px solid var(--line); background: var(--panel-2); color: var(--text-faint); }
+.ptype:disabled { cursor: default; opacity: 0.75; }
+.ptype-application { color: var(--caution); border-color: #413312; }
+.ptype-delegated { color: var(--contained); border-color: #1d4038; }
+.ptype-both { color: var(--caution); border-color: #413312; }
+.ptype:focus-visible, .unrec-x:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.unrecognized { margin-top: 12px; font-size: 12px; color: var(--caution); line-height: 1.7; }
+.unrecognized code { font-family: var(--mono); font-size: 11.5px; color: var(--text); background: var(--ink-2);
+  border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
+.unrec-x { font: inherit; font-size: 11px; color: var(--text-faint); background: none; border: 0; text-decoration: underline; cursor: pointer; }
 
 .analyze-btn { width: 100%; margin-top: 18px; font: inherit; font-weight: 700; font-size: 15px; color: #0b1017;
   background: var(--accent); border: 0; border-radius: var(--radius-sm); padding: 13px; cursor: pointer;
@@ -217,6 +228,41 @@ h1 .sub { color: var(--text-faint); font-weight: 500; }
   border: 1px solid var(--line); border-radius: 4px; min-width: 20px; height: 20px; display: grid;
   place-items: center; flex: none; margin-top: 1px; }
 .verdict-why .step code { font-family: var(--mono); font-size: 12px; color: var(--text); }
+.verdict-caveats { padding: 0 22px 18px; }
+.caveat { font-size: 12.5px; color: var(--text-dim); line-height: 1.55; padding: 9px 12px; margin-top: 8px;
+  border-left: 3px solid var(--caution); background: rgba(217,164,65,0.07); border-radius: 0 6px 6px 0; }
+.caveat b { color: var(--text); }
+.caveat code, .combo code, .types-sec code { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+.combos, .types-sec { background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius);
+  padding: 22px; margin-bottom: 22px; }
+.combos .csub { font-size: 13px; color: var(--text-dim); margin: 0 0 6px; }
+.unrecognized[hidden] { display: none; }
+.combos h3, .types-sec h3 { font-size: 15px; font-weight: 700; margin: 0 0 3px; }
+.combo { border: 1px solid #4a2227; background: var(--takeover-bg); border-radius: var(--radius-sm); padding: 13px 15px; margin-top: 10px; }
+.combo.dep { border-color: #413312; background: var(--caution-bg); }
+.combo-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.combo-kind { font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; padding: 3px 8px;
+  border-radius: 4px; background: var(--takeover); color: #1a0d0e; }
+.combo.dep .combo-kind { background: var(--caution); color: #1c1608; }
+.combo-name { font-weight: 700; font-size: 14px; }
+.combo-status { margin-left: auto; font-size: 11.5px; color: var(--text-faint); }
+.combo-plain { font-size: 13px; color: var(--text-dim); margin: 7px 0 4px; }
+.combo-steps { margin: 4px 0 0 18px; padding: 0; font-size: 12.5px; color: var(--text-dim); }
+.combo-steps .muted, .combo-dep { color: var(--text-faint); }
+.combo-dep, .combo-respond { font-size: 12px; margin-top: 7px; }
+.combo-respond { color: var(--text-dim); }
+.hidden-note { margin-top: 14px; font-size: 12px; color: var(--text-faint); line-height: 1.55; }
+.hidden-note summary { cursor: pointer; }
+.hidden-note summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hidden-note ul { margin: 6px 0 0 18px; padding: 0; }
+/* tenant app detail */
+.det-text { font-size: 12.5px; color: var(--text-dim); }
+.det-code { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+.det-faint { color: var(--text-faint); }
+.det-combo b { color: var(--text); }
+.det-unscored { font-size: 11.5px; color: var(--caution); margin-top: 8px; }
+.det-unscored .det-code { color: inherit; }
+.cred-line .cf.cf-high { color: var(--takeover); } .cred-line .cf.cf-med { color: var(--caution); }
 
 /* blast radius readout */
 .readout { background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius);
@@ -597,6 +643,7 @@ h1 .sub { color: var(--text-faint); font-weight: 500; }
       <!-- selected tray -->
       <span class="field-label" style="margin-top:18px">Selected (<span id="count">0</span>)</span>
       <div class="tray" id="tray"></div>
+      <div class="unrecognized" id="unrecognized" hidden></div>
 
       <button class="analyze-btn" id="analyze" disabled>Analyze blast radius</button>
     </div>

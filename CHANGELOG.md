@@ -4,6 +4,49 @@ Each release's section is copied into its GitHub release notes. If you compare a
 report against one made with an earlier version, read "Verdicts that may change"
 first: a different verdict can come from the tool, not from your tenant.
 
+## v0.10.0 (2026-12-06) · knowledge base 2026.12.06
+
+### Verdicts that may change
+
+- **Delegated permissions are no longer scored as application permissions.** A
+  delegated grant acts as the signed-in user, so a Global-Admin-capable delegated
+  permission (for example `RoleManagement.ReadWrite.Directory` granted through
+  `oauth2PermissionGrants`) is now **conditional**, not direct. In whole-tenant mode,
+  delegated grants no longer plant credentials, self-escalate or write groups, so an
+  app that reached Global Admin only through a delegated grant now shows conditional.
+  The verdict says when this happened and why.
+- **Single-app mode scores a permission with no stated type as application** (the
+  worst case) and says so beside the verdict. Set the type on each chip, or paste the
+  enterprise app's Permissions list from the Entra portal, which carries the type.
+- No escalation classification changed. The 24 new permissions are all "no known path".
+
+### New
+
+- **Teams coverage.** 24 permissions added, GUIDs from the Microsoft Graph permissions
+  reference: tenant-wide chat read and membership, `Channel.Delete.All`, the three
+  `TeamsAppInstallation.ReadWriteAndConsentFor*` permissions, `AppCatalog.ReadWrite.All`,
+  plus `Sites.Read.All`, `Group.Read.All`, basic Teams and directory reads and the
+  `profile`/`email` sign-in scopes.
+- **Unscored permissions are named.** Pasted permission names the knowledge base
+  doesn't know are listed under the selection, and the verdict says it is a floor.
+  Whole-tenant mode names them per app (it used to give only a count, which also
+  miscounted permissions granted as both application and delegated) and in the report.
+- **Dangerous combinations.** Four capabilities no single permission gives: planting a
+  Teams app that outlives this one, planting an account in conversations, wiping content
+  and its containers, and reading a mail thread then replying in it. Shown beside the
+  verdict, never changing it; ones that need a delegated token say so.
+- **Refresh tokens.** `offline_access` is called out with the delegated scopes the token
+  carries, a control for onboarding with a dedicated account, and a vendor question.
+- **Controls and vendor questions follow the grant.** Ones that don't apply (for example
+  Exchange RBAC for Applications with no mail permission) are hidden, and a note lists
+  what was left out. New Teams, membership, restore and payment-verification controls.
+- New preset: Teams-integrated helpdesk app.
+
+### Ranking
+
+- Whole-tenant risk scores add weight for combinations and refresh tokens carrying
+  delegated scopes, so the app order can shift. Verdicts don't depend on it.
+
 ## v0.9.2 (2026-11-11) · knowledge base 2026.11.11b
 
 ### Verdicts that may change
